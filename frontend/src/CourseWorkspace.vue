@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { ApiError, request } from './auth'
 import './workspace.css'
+import TeamPanel from './TeamPanel.vue'
 
 defineProps<{ teacher: boolean }>()
 const emit = defineEmits<{ expired: [] }>()
@@ -174,6 +175,7 @@ function closeProject(p: Project) {
           <button class="link" :disabled="busy" @click="editProject(p)">编辑项目</button>
           <button class="link danger" :disabled="busy" @click="closeProject(p)">关闭项目</button>
         </div>
+        <TeamPanel :project-id="p.id" :editable="teacher && p.status === 'ACTIVE'" @expired="emit('expired')" />
       </article>
     </template>
   </section>

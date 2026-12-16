@@ -26,7 +26,13 @@ class JdbcProjectRepository implements ProjectRepository {
 
     @Override
     public List<Course> courses(long accountId, boolean teacher, long offset, int limit) {
-        if (!teacher) return List.of();
+        if (!teacher) return jdbc.query("""
+                SELECT c.* FROM course c WHERE EXISTS (
+                    SELECT 1 FROM project p JOIN team t ON t.project_id=p.id
+                    JOIN membership m ON m.team_id=t.id
+                    WHERE p.course_id=c.id AND m.account_id=? AND m.left_at IS NULL)
+                ORDER BY c.id DESC LIMIT ? OFFSET ?
+                """, COURSE, accountId, limit, offset);
         return jdbc.query("SELECT c.* FROM course c WHERE c.teacher_id=? ORDER BY c.id DESC LIMIT ? OFFSET ?",
                 COURSE, accountId, limit, offset);
     }
@@ -64,11 +70,24 @@ class JdbcProjectRepository implements ProjectRepository {
 
     @Override
     public List<Project> projects(long courseId, long accountId, boolean teacher, long offset, int limit) {
-        if (!teacher) return List.of();
+        if (!teacher) return jdbc.query("""
+                SELECT p.* FROM project p WHERE p.course_id=? AND EXISTS (
+                    SELECT 1 FROM team t JOIN membership m ON m.team_id=t.id
+                    WHERE t.project_id=p.id AND m.account_id=? AND m.left_at IS NULL)
+                ORDER BY p.id DESC LIMIT ? OFFSET ?
+                """, projectRow, courseId, accountId, limit, offset).stream().map(this::withMilestones).toList();
         return jdbc.query("""
                 SELECT p.* FROM project p JOIN course c ON c.id=p.course_id
                 WHERE p.course_id=? AND c.teacher_id=? ORDER BY p.id DESC LIMIT ? OFFSET ?
                 """, projectRow, courseId, accountId, limit, offset).stream().map(this::withMilestones).toList();
+    }
+
+    @Override
+    public boolean isParticipant(long accountId, long projectId) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM team t JOIN membership m ON m.team_id=t.id
+                    WHERE t.project_id=? AND m.account_id=? AND m.left_at IS NULL)
+                """, Boolean.class, projectId, accountId));
     }
 
     @Override

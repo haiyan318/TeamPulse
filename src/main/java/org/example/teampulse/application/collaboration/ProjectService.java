@@ -36,11 +36,12 @@ public class ProjectService {
     }
 
     public Page<Course> courses(AccountProfile user, int num, int size) {
+        if (user.role() == Role.ADMIN) throw denied();
         return Page.of(repo.courses(user.id(), user.role() == Role.TEACHER, offset(num, size), size + 1), size);
     }
 
     public Page<Project> projects(AccountProfile user, long courseId, int num, int size) {
-        requireOwner(user, courseId);
+        if (user.role() != Role.STUDENT) requireOwner(user, courseId);
         return Page.of(repo.projects(courseId, user.id(), user.role() == Role.TEACHER,
                 offset(num, size), size + 1), size);
     }
@@ -53,7 +54,7 @@ public class ProjectService {
 
     public Project detail(AccountProfile user, long id) {
         var project = repo.project(id, false).orElseThrow(CollaborationException::denied);
-        requireOwner(user, project.courseId());
+        if (user.role() != Role.STUDENT || !repo.isParticipant(user.id(), id)) requireOwner(user, project.courseId());
         return project;
     }
 

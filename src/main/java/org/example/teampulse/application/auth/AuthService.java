@@ -58,6 +58,11 @@ public class AuthService {
         return users.findById(id).filter(UserAccount::isActive).map(AccountProfile::from);
     }
 
+    public Optional<AccountProfile> activeStudent(String username) {
+        return users.findByUsername(validName(username)).filter(UserAccount::isActive)
+                .filter(account -> account.role() == UserAccount.Role.STUDENT).map(AccountProfile::from);
+    }
+
     public record ManagedAccount(long id, String username, UserAccount.Role role, UserAccount.Status status) {
         static ManagedAccount from(UserAccount account) {
             return new ManagedAccount(account.id(), account.username(), account.role(), account.status());

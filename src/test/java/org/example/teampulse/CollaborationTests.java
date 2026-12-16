@@ -91,6 +91,67 @@ class CollaborationTests {
     }
 
     @Test
+    void teamVisibilityAndLeadershipAreLocalToEachGroup() throws Exception {
+        var teacher = actor("TEACHER");
+        var stranger = actor("TEACHER");
+        var a = actor("STUDENT");
+        var b = actor("STUDENT");
+        long courseId = course(teacher);
+        long pid = createProject(teacher, courseId);
+        long other = createProject(teacher, courseId);
+        String path = "/projects/" + pid + "/teams";
+        var create = Map.of("name", "一组", "usernames", List.of(a.username, b.username));
+        call(stranger, "POST", path, create, 403);
+        call(a, "POST", path, create, 403);
+        var first = call(teacher, "POST", path, create, 200);
+        long id = first.get("id").asLong();
+        long m1 = first.at("/members/0/id").asLong();
+        long m2 = first.at("/members/1/id").asLong();
+        var second = call(teacher, "POST", path, Map.of("name", "二组"), 200);
+        String team2 = path + "/" + second.get("id").asLong();
+        var add = Map.of("username", a.username, "version", 1);
+        call(teacher, "POST", team2 + "/members", add, 200);
+        call(teacher, "POST", team2 + "/members", add, 409);
+        call(teacher, "POST", team2 + "/members", Map.of("username", a.username, "version", 2), 400);
+        var leader = Map.of("memberId", m1, "version", 1);
+        call(teacher, "PUT", "/projects/" + other + "/teams/" + id + "/leader", leader, 403);
+        call(teacher, "PUT", team2 + "/leader", Map.of("memberId", m1, "version", 2), 403);
+        String route = path + "/" + id + "/leader";
+        call(teacher, "PUT", route, leader, 200);
+        call(a, "PUT", team2 + "/leader", leader, 403);
+        var roles = call(a, "GET", path, null, 200);
+        assertEquals("MEMBER", roles.at("/items/0/members/0/groupRole").asString());
+        assertEquals("LEADER", roles.at("/items/1/members/0/groupRole").asString());
+        assertEquals(1, call(b, "GET", path, null, 200).get("items").size());
+        assertEquals(1, call(b, "GET", "/courses", null, 200).get("items").size());
+        assertEquals(1, call(b, "GET", "/courses/" + courseId + "/projects", null, 200).get("items").size());
+        call(b, "GET", "/projects/" + other, null, 403);
+        call(b, "PUT", "/projects/" + pid, project("越权", "2026-12-01", 1), 403);
+        var updated = call(teacher, "PUT", route, Map.of("memberId", m2, "version", 2), 200);
+        assertEquals("MEMBER", updated.at("/members/0/groupRole").asString());
+        assertEquals("LEADER", updated.at("/members/1/groupRole").asString());
+        assertEquals(2, jdbc.queryForObject("""
+                SELECT COUNT(*) FROM collaboration_change WHERE object_id=? AND action_name='LEADER_ASSIGNED'
+                """, Integer.class, id));
+        call(teacher, "POST", "/projects/" + pid + "/close", Map.of("version", 1), 200);
+        call(teacher, "POST", path, create, 409);
+        call(teacher, "PUT", route, Map.of("memberId", m1, "version", 3), 409);
+        call(b, "GET", path, null, 200);
+    }
+
+    @Test
+    void invalidRosterRollsBackWholeTeam() throws Exception {
+        var teacher = actor("TEACHER");
+        var student = actor("STUDENT");
+        String path = "/projects/" + createProject(teacher, course(teacher)) + "/teams";
+        for (String invalid : List.of(student.username, teacher.username, "missing")) {
+            call(teacher, "POST", path, Map.of("name", "失败", "usernames", List.of(student.username, invalid)), 400);
+        }
+        assertEquals(0, call(teacher, "GET", path, null, 200).get("items").size());
+        call(student, "GET", path, null, 403);
+    }
+
+    @Test
     void versionedChangesAndCloseKeepMilestones() throws Exception {
         var teacher = actor("TEACHER");
         long pid = createProject(teacher, course(teacher));
