@@ -1,27 +1,48 @@
 # TeamPulse
 
-课程小组项目进度风险预警与贡献分析系统。当前工程提供 Spring Boot 和 Vue 3 的开发基础，业务用例与数据库表待实现。
+课程小组项目进度风险预警与贡献分析系统。按 2026-12-14 版《软件设计规格说明书》分四阶段交付。当前完成 R01 账号与权限，下一轮为 UC-02 课程与项目。登录后显示当前身份和进度总览空态，管理员可查询账号、调整角色和启停账号。
 
-## 本地启动
+- [四阶段接力实施计划](docs/四阶段接力实施计划.md) 将 15 个用例安排为 20 轮，每人建议主责 5 轮。表中列出各轮工作量、依赖、交付物与验收条件。
+- [第 01 轮账号权限交接](docs/第01轮账号权限交接.md) 包含接口、首个管理员初始化、验收步骤及 R02 开发入口。
 
-用 IDEA 打开仓库根目录，使用 JDK 21 导入 Maven 工程。运行 `TeamPulseApplication` 或在 PowerShell 中执行 `.\mvnw.cmd spring-boot:run`。默认使用 dev，后端地址为 `http://127.0.0.1:8080/api`。
+## 先验证工程
 
-使用 Node.js 24，在 frontend 目录执行 `npm ci` 和 `npm run dev`，访问 `http://127.0.0.1:5173`。Vite 将 /api 请求原路径转发给后端。首页当前仅显示项目名称。受保护的 API 在缺少有效令牌时返回 401。
+IDEA 打开仓库根目录，以 JDK 21 导入 Maven 工程。使用 Node.js 24。以下命令在根目录的 PowerShell 中运行。
 
-本机 MySQL 8.4 的默认目标为 localhost:3306/teampulse。请使用独立的开发数据库和账号。通过环境变量 DB_HOST、DB_PORT、DB_USER、DB_PASSWORD 提供连接信息。程序按需连接，关闭自动执行 SQL。开发环境的成果文件路径默认为用户目录下的 .teampulse/files，可通过 STORAGE_PATH 配置。
+```powershell
+.\mvnw.cmd verify
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
+```
 
-JWT_SECRET 使用不少于 32 字节的随机数据经 Base64 编码。开发环境未提供时每次启动生成临时密钥。演示环境须提供独立密钥。请将个人配置保存在环境变量中，避免提交凭据、令牌、私钥或成果文件。
+已安装 Maven 时也可执行 `mvn verify`。后端测试采用 test 配置、内存 H2 和随机本地端口。保持 test 数据源为内存库，避免在测试进程中设置外部数据源覆盖项。
 
-## 结构与验证
+## 本地运行
 
-前端位于 frontend。后端 src/main/java/org/example/teampulse 下的 api、application、domain、repository、infrastructure 分别对应接口、应用服务、领域、数据访问和基础设施。应用服务按账号权限、任务协作、项目监测、贡献评价、报告审计划分。登录签发、数据范围权限、成果读写和各业务事务后续按用例实现。
+1. 在独立 MySQL 8.4 开发实例准备名为 `teampulse` 的空库和专用账号。初始化需要建表权，当前运行时使用查询、新增和更新权限。若已有同名业务库，请改用其他实例或端口。建表脚本 [001_user_account.sql](src/main/resources/db/001_user_account.sql) 不会升级已有同名表。
+2. 在根目录的 PowerShell 中设置连接参数。下面示例通过提示录入开发库密码，首次运行启用自动建表。
 
-接口响应包含 code、message、data、timestamp。分页使用 pageNum、pageSize。接口时间使用 Asia/Shanghai 和 yyyy-MM-dd HH:mm:ss，内部计算与快照保留精确时点。
+```powershell
+$env:DB_HOST = '127.0.0.1'
+$env:DB_PORT = '3306'
+$env:DB_USER = 'teampulse'
+$env:DB_PASSWORD = [Net.NetworkCredential]::new('', (Read-Host '开发库密码' -AsSecureString)).Password
+$env:DB_INIT_MODE = 'always'
+.\mvnw.cmd spring-boot:run
+```
 
-在根目录执行 `.\mvnw.cmd verify` 或 `mvn verify`。在 frontend 目录执行 `npm ci` 和 `npm run build`。后端测试使用随机本地端口，无需真实数据库。
+首次成功启动后，在后续启动时省略 `DB_INIT_MODE`。若沿用此终端，停止后端后先执行 `Remove-Item Env:DB_INIT_MODE`。默认关闭自动建表。也可在 IDEA 为 TeamPulseApplication 配置相同环境变量，使用默认 dev 配置。API 位于 `http://127.0.0.1:8080/api`。
+
+3. 另开终端，在根目录执行 `npm.cmd --prefix frontend run dev`，访问 `http://127.0.0.1:5173`。Vite 原路径转发 /api。首次访问选择“去注册”。新账号默认是学生，教师身份由管理员授予，详见交接文档。
+
+## 配置与分层
+
+`JWT_SECRET` 使用至少 32 字节随机数据的 Base64 编码。开发环境未提供时每次启动生成临时密钥，重启后需重新登录。演示环境必须独立提供密钥。`JWT_EXPIRE_MINUTES` 默认为 60。开发环境预留成果文件目录为用户目录下的 .teampulse/files，可通过 STORAGE_PATH 修改。个人配置、口令、令牌、证书私钥和成果文件均不提交。
+
+Vue 页面在 frontend。后端 src/main/java/org/example/teampulse 下的 api、application、domain、repository、infrastructure 分别为接口、应用服务、领域、仓储接口和基础设施。应用服务分 auth、collaboration、monitoring、evaluation、reporting。接口统一返回 code、message、data、timestamp，分页使用 pageNum、pageSize，时间按 Asia/Shanghai 和 yyyy-MM-dd HH:mm:ss 展示。
 
 ## 课程演示环境
 
-在独立环境完成上述两项构建。在根目录的本地 .env 文件或部署环境中提供 DB_USER、DB_PASSWORD、MYSQL_ROOT_PASSWORD、JWT_SECRET、TLS_DIR。TLS_DIR 指向专用证书目录，包含 fullchain.pem 和 privkey.pem。使用独立的数据库用户及不同的随机口令。
+先完成两项构建。在根目录本地 .env 文件或部署环境中提供 DB_USER、DB_PASSWORD、MYSQL_ROOT_PASSWORD、JWT_SECRET、TLS_DIR。TLS_DIR 指向包含 fullchain.pem 和 privkey.pem 的证书目录。使用独立的数据库用户及不同的随机口令。
 
-先运行 `docker compose config --quiet` 检查配置，然后运行 `docker compose up -d`。Nginx 将 HTTP 转到 HTTPS，托管前端并反向代理 /api。只有 80、443 对外发布。MySQL 8.4 与成果文件各使用单独的数据卷，浏览器仅能通过应用访问业务数据。
+执行 `docker compose config --quiet` 后运行 `docker compose up -d`。MySQL 仅在首次初始化空数据卷时执行挂载的建表脚本。对已有卷请先备份、核对表结构并按需应用脚本。Nginx 将 HTTP 转到 HTTPS，托管前端并反向代理 /api。只发布 80、443，数据库与成果文件使用独立卷。

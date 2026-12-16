@@ -10,6 +10,7 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - database:/var/lib/mysql
+      - ./src/main/resources/db/001_user_account.sql:/docker-entrypoint-initdb.d/001_user_account.sql:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
       interval: 5s

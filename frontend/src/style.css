@@ -1,0 +1,52 @@
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font: 16px/1.6 system-ui, "Microsoft YaHei", sans-serif;
+  color: #18372f;
+  background: radial-gradient(ellipse at 15% 60%, #e2f1e8, transparent 57%), #f5f8f5;
+  min-height: 100svh;
+}
+header, main { width: min(1080px, 88%); margin: auto; }
+header, .brand, .access { display: flex; align-items: center; }
+header { height: 86px; justify-content: space-between; border-bottom: 1px solid #d8e4dc; }
+header span, p { color: #526963; font-size: .92rem; }
+.brand { gap: 11px; font-size: 1.35rem; font-weight: 750; letter-spacing: -.04em; }
+.access { min-height: calc(100svh - 86px); justify-content: space-between; gap: 3rem; padding: 3rem 0 5rem; }
+.intro { flex: 1; }
+h1, h2, p { margin: 0; }
+h1 { font-size: clamp(2rem, 4.2vw, 3.75rem); letter-spacing: -.04em; line-height: 1.32; }
+h2 { font-size: 1.65rem; margin-bottom: .35rem; }
+.eyebrow { color: #216555; font-weight: 650; letter-spacing: .1em; margin-bottom: 1rem; }
+.description { margin-top: 1.25rem; font-size: 1.04rem; }
+.chart { display: block; width: min(100%, 435px); margin-top: 2rem; }
+.panel, .empty { background: white; border: 1px solid #d8e4dc; border-radius: 22px; padding: clamp(24px, 3.5vw, 44px); }
+.panel { width: min(435px, 48%); box-shadow: 0 20px 56px #1941330d; }
+fieldset { padding: 0; border: 0; margin: 1.65rem 0 1.2rem; min-width: 0; display: grid; gap: 1.1rem; }
+label { font-weight: 600; font-size: .94rem; }
+input, button { font: inherit; }
+input { display: block; width: 100%; border: 1px solid #c6d6ce; border-radius: 9px; margin-top: 6px; padding: 12px; font-weight: normal; }
+:focus-visible { outline: 3px solid #68b99d; outline-offset: 3px; }
+button { cursor: pointer; border: none; font-weight: 650; }
+button:disabled { opacity: .65; cursor: wait; }
+.primary { border-radius: 10px; background: #165b50; color: white; padding: 13px; margin-top: 5px; }
+.primary:hover { background: #0d483e; }
+.link { color: #12614f; background: none; padding: .2rem; }
+.link:hover { text-decoration: underline; }
+.alternate { text-align: center; }
+.error { color: #ac3232; }
+.notice { color: #17654e; }
+.overview { padding-top: 4rem; overflow-wrap: anywhere; }
+.empty { margin-top: 2rem; }
+.management form { display: flex; gap: 1rem; align-items: end; flex-wrap: wrap; margin: 1rem 0; }
+.management label { flex: 1 1 12rem; min-width: 0; }
+.management select { display: block; width: 100%; font: inherit; color: inherit; background: white; border: 1px solid #c6d6ce; border-radius: 9px; padding: 12px; margin-top: 6px; }
+.management button { padding-inline: 1.5rem; }
+@media (max-width: 760px) {
+  header { height: 68px; }
+  header span { font-size: .78rem; }
+  .brand { font-size: 1.12rem; gap: 6px; }
+  .access { display: block; padding: 2rem 0; min-height: auto; }
+  .intro .eyebrow, .description, .chart, .intro br { display: none; }
+  .intro h1 { font-size: clamp(1.28rem, 5.6vw, 1.9rem); margin-bottom: 1.4rem; }
+  .panel { width: 100%; }
+}
