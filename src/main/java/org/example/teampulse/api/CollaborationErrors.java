@@ -10,7 +10,7 @@ import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
-@RestControllerAdvice(assignableTypes = {CourseController.class, GroupController.class})
+@RestControllerAdvice(assignableTypes = {CourseController.class, GroupController.class, TaskController.class})
 class CollaborationErrors {
     @ExceptionHandler(CollaborationException.class)
     ResponseEntity<ApiResponse<Void>> business(CollaborationException error) {
@@ -22,7 +22,8 @@ class CollaborationErrors {
         return ResponseEntity.status(status).body(ApiResponse.of(error.code.name(), error.getMessage(), null));
     }
 
-    @ExceptionHandler({HttpMessageNotReadableException.class, TypeMismatchException.class})
+    @ExceptionHandler({HttpMessageNotReadableException.class, TypeMismatchException.class,
+            org.springframework.web.bind.MissingServletRequestParameterException.class})
     ResponseEntity<ApiResponse<Void>> invalid() {
         return ResponseEntity.badRequest().body(ApiResponse.of("INVALID_INPUT", "请检查字段格式和日期", null));
     }

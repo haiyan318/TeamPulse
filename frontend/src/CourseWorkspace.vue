@@ -4,7 +4,7 @@ import { ApiError, request } from './auth'
 import './workspace.css'
 import TeamPanel from './TeamPanel.vue'
 
-defineProps<{ teacher: boolean }>()
+defineProps<{ teacher: boolean, accountId: number }>()
 const emit = defineEmits<{ expired: [] }>()
 type Course = { id: number, name: string, term: string, version: number }
 type Project = { id: number, name: string, goal: string, startDate: string, endDate: string,
@@ -175,7 +175,8 @@ function closeProject(p: Project) {
           <button class="link" :disabled="busy" @click="editProject(p)">编辑项目</button>
           <button class="link danger" :disabled="busy" @click="closeProject(p)">关闭项目</button>
         </div>
-        <TeamPanel :project-id="p.id" :editable="teacher && p.status === 'ACTIVE'" @expired="emit('expired')" />
+        <TeamPanel :project-id="p.id" :project-name="p.name" :account-id="accountId"
+          :closed="p.status !== 'ACTIVE'" :editable="teacher && p.status === 'ACTIVE'" @expired="emit('expired')" />
       </article>
     </template>
   </section>

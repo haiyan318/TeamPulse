@@ -106,7 +106,7 @@ function expired() {
     <p class="eyebrow">{{ roles[user.role] }} · {{ user.username }}</p>
     <h1>进度总览</h1>
     <AccountAdmin v-if="user.role === 'ADMIN'" :operator="user" @expired="expired" />
-    <CourseWorkspace v-else :teacher="user.role === 'TEACHER'" @expired="expired" />
+    <CourseWorkspace v-else :teacher="user.role === 'TEACHER'" :account-id="user.id" @expired="expired" />
   </main>
   <main v-else class="access">
     <section class="intro">

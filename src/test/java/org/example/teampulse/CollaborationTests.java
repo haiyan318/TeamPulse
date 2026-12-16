@@ -154,6 +154,110 @@ class CollaborationTests {
     }
 
     @Test
+    void taskCreationScopeRetryHistoryAndPlan() throws Exception {
+        var teacher = actor("TEACHER");
+        var a = actor("STUDENT");
+        var b = actor("STUDENT");
+        long pid = createProject(teacher, course(teacher));
+        String base = "/projects/" + pid + "/teams";
+        var team = call(teacher, "POST", base, Map.of("name", "第一组", "usernames", List.of(a.username, b.username)), 200);
+        long leader = team.at("/members/0/id").asLong();
+        long second = team.at("/members/1/id").asLong();
+        String group = base + "/" + team.get("id").asLong();
+        call(teacher, "PUT", group + "/leader", Map.of("memberId", leader, "version", 1), 200);
+        String path = group + "/tasks";
+        var other = call(teacher, "POST", base, Map.of("name", "第二组", "usernames", List.of(b.username)), 200);
+        String otherPath = base + "/" + other.get("id").asLong() + "/tasks";
+        long outside = other.at("/members/0/id").asLong();
+        var data = task(leader);
+        call(a, "GET", otherPath, null, 403);
+        call(a, "POST", otherPath, data, 403);
+        call(b, "POST", path, data, 403);
+        call(a, "POST", path, task(outside), 400);
+        for (var invalid : List.of(Map.of("name", " "), Map.of("dueDate", "2026-09-01"),
+                Map.of("difficulty", 6), Map.of("estHours", 1.02), Map.of("participants", List.of(outside)),
+                Map.of("participants", List.of(leader)))) {
+            var copy = task(leader);
+            copy.putAll(invalid);
+            call(a, "POST", path, copy, 400);
+        }
+        assertEquals(0, count("schedule_plan_version", pid));
+        data.put("participants", List.of(second));
+        JsonNode first;
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var left = pool.submit(() -> call(a, "POST", path, data, 200));
+            var right = pool.submit(() -> call(a, "POST", path, data, 200));
+            first = left.get();
+            assertEquals(first, right.get());
+        }
+        long id = first.get("id").asLong();
+        assertEquals("NOT_STARTED", first.get("status").asString());
+        assertEquals(2, first.get("assignments").size());
+        assertEquals(1, count("task", pid));
+        assertEquals(1, count("schedule_plan_version", pid));
+        assertEquals(1, count("schedule_plan_item", pid));
+        var at = jdbc.queryForObject("SELECT effective_at FROM schedule_plan_version WHERE project_id=?",
+                java.time.LocalDateTime.class, pid);
+        assertEquals(1, call(b, "GET", path, null, 200).get("items").size());
+        assertEquals(id, call(a, "GET", path + "/open/" + leader, null, 200).get(0).asLong());
+        data.put("name", "冲突");
+        call(a, "POST", path, data, 409);
+        call(teacher, "POST", otherPath, task(outside), 200);
+        assertEquals(3, count("schedule_plan_item", pid));
+        var edit = task(second);
+        edit.put("rowVersion", 1);
+        call(a, "PUT", path + "/" + id, edit, 200);
+        call(a, "PUT", path + "/" + id, edit, 409);
+        assertEquals(0, call(a, "GET", path + "/open/" + leader, null, 200).size());
+        assertEquals(second, call(a, "GET", path, null, 200).at("/items/0/assignments/0/memberId").asLong());
+        var past = taskService.assignmentsAt(new org.example.teampulse.application.auth.AccountProfile(
+                a.id, a.username, org.example.teampulse.domain.UserAccount.Role.STUDENT),
+                pid, team.get("id").asLong(), id, at);
+        assertEquals(leader, past.getFirst().memberId());
+        assertEquals(0, call(a, "GET", path + "/" + id + "/assignments?at=2000-01-01%2000:00:00",
+                null, 200).size());
+        assertEquals(second, call(a, "GET", path + "/" + id + "/assignments?at=2099-01-01%2000:00:00",
+                null, 200).at("/0/memberId").asLong());
+        assertEquals(5, count("schedule_plan_item", pid));
+        assertEquals(2L, jdbc.queryForObject("SELECT schedule_state_version FROM project WHERE id=?", Long.class, pid));
+        call(teacher, "POST", "/projects/" + pid + "/close", Map.of("version", 1), 200);
+        call(a, "POST", path, task(second), 409);
+        call(teacher, "GET", path, null, 200);
+    }
+
+    @Autowired org.example.teampulse.application.collaboration.TaskService taskService;
+
+    private int count(String table, long pid) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM " + table + " WHERE project_id=?", Integer.class, pid);
+    }
+
+    private Map<String,Object> task(long owner) {
+        return new HashMap<>(Map.of("name", "原型设计", "description", "完成课程原型", "startDate", "2026-10-02",
+                "dueDate", "2026-10-10", "priority", 3, "difficulty", 4, "estHours", 2.5,
+                "ownerId", owner, "requestKey", UUID.randomUUID().toString()));
+    }
+
+    @Test
+    void failedPlanInsertRollsBackTaskAndAssignment() throws Exception {
+        var teacher = actor("TEACHER");
+        var a = actor("STUDENT");
+        long pid = createProject(teacher, course(teacher));
+        String base = "/projects/" + pid + "/teams";
+        var t = call(teacher, "POST", base, Map.of("name", "甲", "usernames", List.of(a.username)), 200);
+        long member = t.at("/members/0/id").asLong();
+        assertTrue(env.getRequiredProperty("spring.datasource.url").startsWith("jdbc:h2:mem:"));
+        jdbc.execute("ALTER TABLE schedule_plan_item ADD CONSTRAINT fail_test CHECK (project_id <> " + pid + ")");
+        try {
+            call(teacher, "POST", base + "/" + t.get("id").asLong() + "/tasks", task(member), 503);
+            assertEquals(0, count("task", pid));
+            assertEquals(0, count("schedule_plan_version", pid));
+            assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM task_assignment WHERE member_id=?", Integer.class, member));
+        } finally {
+            jdbc.execute("ALTER TABLE schedule_plan_item DROP CONSTRAINT fail_test");
+        }
+    }
+
+    @Test
     void versionedChangesAndCloseKeepMilestones() throws Exception {
         var teacher = actor("TEACHER");
         long pid = createProject(teacher, course(teacher));

@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { request, ApiError } from './auth'
+import TaskBoard from './TaskBoard.vue'
 
-const props = defineProps<{ projectId: number, editable: boolean }>()
+const props = defineProps<{ projectId: number, projectName: string, editable: boolean, closed: boolean, accountId: number }>()
 const emit = defineEmits<{ expired: [] }>()
-type Member = { id: number, username: string, groupRole: string, joinedAt: string, active: boolean }
+type Member = { id: number, accountId: number, username: string, groupRole: string, joinedAt: string, active: boolean }
 type Team = { id: number, name: string, version: number, members: Member[] }
 const base = '/projects/' + props.projectId + '/teams'
 const teams = ref<Team[]>([])
 const open = ref(false)
+const selectedTeam = ref(0)
 const creating = ref(false)
 const name = ref('')
 const roster = ref('')
@@ -91,7 +93,12 @@ function change(team: Team, leader?: Member) {
         </form>
         <p v-if="!creating && !teams.length && !busy && !error">暂无小组</p>
         <section v-for="team in teams" :key="team.id" class="roster">
-          <div class="row"><h3>{{ team.name }}</h3><span>{{ team.members.length }} 人</span></div>
+          <div class="row"><h3>{{ team.name }}</h3><span>{{ team.members.length }} 人</span>
+            <button class="primary" @click="selectedTeam = team.id">任务看板</button>
+          </div>
+          <TaskBoard v-if="selectedTeam === team.id" :project-id="projectId" :project-name="projectName"
+            :team="team" :account-id="accountId" :closed="closed" :teacher="editable"
+            @close="selectedTeam = 0" @expired="emit('expired')" />
           <div v-for="member in team.members" :key="member.id" class="row member">
             <strong>{{ member.username }}</strong>
             <span v-if="!member.active" class="badge muted">账号不可用</span>
