@@ -206,6 +206,9 @@ class CollaborationTests {
         assertEquals(3, count("schedule_plan_item", pid));
         var edit = task(second);
         edit.put("rowVersion", 1);
+        var foreign = task(outside);
+        foreign.put("rowVersion", 1);
+        call(teacher, "PUT", otherPath + "/" + id, foreign, 403);
         call(a, "PUT", path + "/" + id, edit, 200);
         call(a, "PUT", path + "/" + id, edit, 409);
         assertEquals(0, call(a, "GET", path + "/open/" + leader, null, 200).size());
@@ -218,6 +221,11 @@ class CollaborationTests {
                 null, 200).size());
         assertEquals(second, call(a, "GET", path + "/" + id + "/assignments?at=2099-01-01%2000:00:00",
                 null, 200).at("/0/memberId").asLong());
+        assertEquals(3, count("schedule_plan_item", pid));
+        assertEquals(2, count("schedule_plan_version", pid));
+        edit.put("rowVersion", 2);
+        edit.put("dueDate", "2026-10-13");
+        call(a, "PUT", path + "/" + id, edit, 200);
         assertEquals(5, count("schedule_plan_item", pid));
         assertEquals(2L, jdbc.queryForObject("SELECT schedule_state_version FROM project WHERE id=?", Long.class, pid));
         call(teacher, "POST", "/projects/" + pid + "/close", Map.of("version", 1), 200);

@@ -57,6 +57,11 @@ public class TaskService {
         var details = validate(input);
         var members = assignments(input, team);
         boolean create = taskId == null;
+        boolean planChanged = create;
+        if (!create) {
+            var existing = tasks.find(teamId, taskId).orElseThrow(CollaborationException::denied);
+            planChanged = !existing.details().samePlan(details);
+        }
         long revision;
         if (create) {
             String key = required(input.requestKey(), 80, "提交请求号");
@@ -77,7 +82,7 @@ public class TaskService {
             if (!tasks.edit(taskId, teamId, input.rowVersion(), details, input.ownerId())) throw conflict();
             revision = input.rowVersion() + 1;
         }
-        tasks.appendRevision(projectId, taskId, user.id(), revision, members, details.difficulty(), create);
+        tasks.appendRevision(projectId, taskId, user.id(), revision, members, details.difficulty(), create, planChanged);
         return tasks.find(teamId, taskId).orElseThrow();
     }
 

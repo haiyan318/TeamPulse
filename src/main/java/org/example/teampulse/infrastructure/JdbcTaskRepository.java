@@ -47,7 +47,7 @@ class JdbcTaskRepository implements TaskRepository {
 
     @Override
     public void appendRevision(long project, long task, long actor, long revision, List<Long> members,
-                               int difficulty, boolean created) {
+                               int difficulty, boolean created, boolean planChanged) {
         // 调用方已锁定项目，版本号按项目递增，分工与计划共用同一生效时点。
         var at = LocalDateTime.now(ZoneId.of("Asia/Shanghai")).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         for (long member : members) {
@@ -56,6 +56,16 @@ class JdbcTaskRepository implements TaskRepository {
                     VALUES (?,?,?,?,?,?,?)
                     """, task, member, member == members.getFirst(), revision, at, actor, difficulty);
         }
+        long plan = planChanged ? appendPlan(project, actor, at, created)
+                : jdbc.queryForObject("SELECT current_plan_version_id FROM project WHERE id=?", Long.class, project);
+        jdbc.update("""
+                INSERT INTO collaboration_change(operator_id,action_name,object_id,detail,changed_at)
+                VALUES (?,?,?,?,?)
+                """, actor, created ? "TASK_CREATED" : "TASK_EDITED", task,
+                "UC-04 revision=" + revision + ", plan=" + plan, at);
+    }
+
+    private long appendPlan(long project, long actor, LocalDateTime at, boolean created) {
         long next = jdbc.queryForObject("""
                 SELECT COALESCE(MAX(version_no),0)+1 FROM schedule_plan_version WHERE project_id=?
                 """, Long.class, project);
@@ -72,11 +82,7 @@ class JdbcTaskRepository implements TaskRepository {
                 UPDATE project SET current_plan_version_id=?, schedule_state_version=schedule_state_version+?
                 WHERE id=?
                 """, plan, created ? 1 : 0, project);
-        jdbc.update("""
-                INSERT INTO collaboration_change(operator_id,action_name,object_id,detail,changed_at)
-                VALUES (?,?,?,?,?)
-                """, actor, created ? "TASK_CREATED" : "TASK_EDITED", task,
-                "UC-04 revision=" + revision + ", plan=" + plan, at);
+        return plan;
     }
 
     private static final RowMapper<Task.Assignment> MEMBER = (rs, row) ->
