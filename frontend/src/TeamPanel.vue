@@ -18,6 +18,31 @@ const additions = ref<Record<number,string>>({})
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
+type Responsibility = { taskId: number, name: string, taskVersion: number }
+type Preview = { tasks: Responsibility[], version: number }
+const leaving = ref<{ team: Team, member: Member, preview: Preview, targets: Record<number,number> }>()
+
+function previewLeave(team: Team, member: Member) {
+  run(async () => {
+    const preview = await request<Preview>(base + '/' + team.id + '/members/' + member.id + '/handover')
+    leaving.value = { team, member, preview, targets: {} }
+  })
+}
+
+function leave() {
+  const job = leaving.value
+  if (!job || !window.confirm('确认完成责任交接并移除「' + job.member.username + '」？')) return
+  run(async () => {
+    const assignments = job.preview.tasks.map(t => ({
+      taskId: t.taskId, taskVersion: t.taskVersion, successorMemberId: job.targets[t.taskId],
+    }))
+    const updated = await request<Team>(base + '/' + job.team.id + '/members/' + job.member.id + '/leave',
+      'POST', { version: job.preview.version, assignments })
+    teams.value = teams.value.map(t => t.id === updated.id ? updated : t)
+    notice.value = job.member.username + ' 已离组，原分工已保留'
+    leaving.value = undefined
+  })
+}
 
 async function run(action: () => Promise<void>) {
   if (busy.value) return
@@ -41,6 +66,7 @@ async function refresh() {
     if (!result.hasMore) break
   }
   teams.value = rows
+  leaving.value = undefined
 }
 
 function toggle() {
@@ -107,7 +133,27 @@ function change(team: Team, leader?: Member) {
             <small>{{ member.joinedAt.slice(0, 10) }} 加入</small>
             <button v-if="editable && member.active && member.groupRole !== 'LEADER'"
               class="link" @click="change(team, member)">设为组长</button>
+            <button v-if="editable" type="button" class="link danger" :aria-label="'办理离组 ' + member.username"
+              @click="previewLeave(team, member)">办理离组</button>
           </div>
+          <form v-if="editable && leaving && leaving.team.id === team.id" class="leave-form" @submit.prevent="leave">
+            <strong>{{ leaving.member.username }} · 离组交接</strong>
+            <p v-if="leaving.member.groupRole === 'LEADER'">离组后将解除组长身份，请及时指定新组长。</p>
+            <p v-if="!leaving.preview.tasks.length">没有在办主责任务，可以直接离组。</p>
+            <label v-for="item in leaving.preview.tasks" :key="item.taskId">
+              T{{ item.taskId }} · {{ item.name }} 的承接人
+              <select v-model="leaving.targets[item.taskId]" required>
+                <option disabled :value="undefined">选择本组其他有效成员</option>
+                <option v-for="m in team.members.filter(m => m.active && m.id !== leaving?.member.id)"
+                  :key="m.id" :value="m.id">{{ m.username }}</option>
+              </select>
+            </label>
+            <div class="row">
+              <button class="primary" :disabled="leaving.preview.tasks.some(t => !leaving?.targets[t.taskId])">确认交接并离组</button>
+              <button type="button" class="link" @click="previewLeave(team, leaving.member)">重读任务</button>
+              <button type="button" class="link" @click="leaving = undefined">取消</button>
+            </div>
+          </form>
           <form v-if="editable" class="row" @submit.prevent="change(team)">
             <label>学生用户名<input v-model.trim="additions[team.id]" required maxlength="64" autocomplete="off"></label>
             <button class="secondary">添加成员</button>
@@ -123,4 +169,6 @@ function change(team: Team, leader?: Member) {
 .roster { display: grid; gap: .9rem; background: #f5f8f5; padding: 1rem; border-radius: .9rem; min-width: 0; }
 .member { padding-top: .6rem; border-top: 1px solid #dce6e0; }
 .member small { color: #526963; margin-right: auto; }
+.leave-form { display: grid; gap: .8rem; padding: 1.15rem; border: 1px solid #d8e4db;
+  background: white; border-radius: .8rem; grid-template-columns: minmax(0,1fr); }
 </style>

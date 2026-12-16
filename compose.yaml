@@ -16,6 +16,7 @@ services:
       - ./src/main/resources/db/003b_leader_fk.sql:/docker-entrypoint-initdb.d/003b_leader_fk.sql:ro
       - ./src/main/resources/db/004_project_versions.sql:/docker-entrypoint-initdb.d/004_project_versions.sql:ro
       - ./src/main/resources/db/004_task.sql:/docker-entrypoint-initdb.d/004_task.sql:ro
+      - ./src/main/resources/db/005_status_handover.sql:/docker-entrypoint-initdb.d/005_status_handover.sql:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
       interval: 5s

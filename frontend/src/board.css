@@ -44,6 +44,17 @@ body:has(.board[open]) { overflow: hidden; }
 .board dt { color: #546b64; }
 .board dd { margin: 0; }
 .board .summary { white-space: pre-wrap; }
+.board .secondary { padding: .65rem 1rem; border-radius: 10px; background: #e3f2eb; color: #125c49; }
+.board .blocked { color: #934109; margin-top: 1rem; }
+.status-change { display: flex; align-items: end; gap: .8rem; margin: 1.3rem 0; flex-wrap: wrap; }
+.status-change label { flex: 1 1 9rem; min-width: 0; }
+.status-change label + label { flex-grow: 2; }
+.timeline { list-style: none; margin: 0 0 0 .4rem; padding: 0; }
+.timeline li { position: relative; border-left: 2px solid #d9e6df; padding: 0 0 1.1rem 1.2rem; }
+.timeline li::before { position: absolute; content: ''; width: .7rem; height: .7rem; top: .45rem;
+  left: -.4rem; background: #9ab7a9; border-radius: 50%; }
+.timeline li:first-child::before { background: #157251; }
+.timeline span { font-size: .92rem; }
 @media (max-width: 760px) {
   .board .lane { min-height: 0; }
   .board .filters { gap: .5rem; margin-bottom: .75rem; }

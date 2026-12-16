@@ -14,5 +14,6 @@ public interface TaskRepository {
     List<Task> board(long teamId, long offset, int limit);
     Optional<Task> find(long teamId, long taskId);
     List<Long> openTaskIds(long teamId, long memberId);
+    void handover(Task task, long from, long to, long actor);
     List<Task.Assignment> assignmentsAt(long teamId, long taskId, LocalDateTime cutoff);
 }

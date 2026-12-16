@@ -27,12 +27,17 @@ class JdbcTaskRepository implements TaskRepository {
 
     @Override
     public long create(long project, long team, long actor, String key, String hash, Task.Details d, long owner) {
-        return db.insert("""
+        long id = db.insert("""
                 INSERT INTO task (project_id,team_id,created_by,request_key,request_hash,name,description,
                     priority,difficulty,est_hours,start_date,due_date,planned_days,owner_id)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """, project, team, actor, key, hash, d.name(), d.description(), d.priority(), d.difficulty(),
                 d.estHours(), d.startDate(), d.dueDate(), d.plannedDays(), owner);
+        jdbc.update("""
+                INSERT INTO task_status_history(task_id,to_status,reason,operator_id,row_version)
+                VALUES (?,'NOT_STARTED','创建任务',?,1)
+                """, id, actor);
+        return id;
     }
 
     @Override
@@ -46,16 +51,33 @@ class JdbcTaskRepository implements TaskRepository {
     }
 
     @Override
+    public void handover(Task task, long from, long to, long actor) {
+        if (jdbc.update("""
+                UPDATE task SET owner_id=?,row_version=row_version+1
+                WHERE id=? AND team_id=? AND row_version=? AND owner_id=? AND status NOT IN ('DONE','CANCELLED')
+                """, to, task.id(), task.teamId(), task.rowVersion(), from) != 1) {
+            throw org.example.teampulse.application.collaboration.CollaborationException.conflict();
+        }
+        long revision = task.rowVersion() + 1;
+        var members = new ArrayList<Long>();
+        members.add(to);
+        for (var member : task.assignments()) {
+            if (member.memberId() != from && member.memberId() != to) members.add(member.memberId());
+        }
+        var at = LocalDateTime.now(ZoneId.of("Asia/Shanghai")).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        insertAssignments(task.id(), actor, revision, members, task.details().difficulty(), at);
+        jdbc.update("""
+                INSERT INTO task_handover(task_id,from_member_id,to_member_id,operator_id,task_version,changed_at)
+                VALUES (?,?,?,?,?,?)
+                """, task.id(), from, to, actor, revision, at);
+    }
+
+    @Override
     public void appendRevision(long project, long task, long actor, long revision, List<Long> members,
                                int difficulty, boolean created, boolean planChanged) {
         // 调用方已锁定项目，版本号按项目递增，分工与计划共用同一生效时点。
         var at = LocalDateTime.now(ZoneId.of("Asia/Shanghai")).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
-        for (long member : members) {
-            jdbc.update("""
-                    INSERT INTO task_assignment(task_id,member_id,is_main,revision,effective_at,operator_id,difficulty)
-                    VALUES (?,?,?,?,?,?,?)
-                    """, task, member, member == members.getFirst(), revision, at, actor, difficulty);
-        }
+        insertAssignments(task, actor, revision, members, difficulty, at);
         long plan = planChanged ? appendPlan(project, actor, at, created)
                 : jdbc.queryForObject("SELECT current_plan_version_id FROM project WHERE id=?", Long.class, project);
         jdbc.update("""
@@ -63,6 +85,16 @@ class JdbcTaskRepository implements TaskRepository {
                 VALUES (?,?,?,?,?)
                 """, actor, created ? "TASK_CREATED" : "TASK_EDITED", task,
                 "UC-04 revision=" + revision + ", plan=" + plan, at);
+    }
+
+    private void insertAssignments(long task, long actor, long revision, List<Long> members,
+                                   int difficulty, LocalDateTime at) {
+        for (long member : members) {
+            jdbc.update("""
+                    INSERT INTO task_assignment(task_id,member_id,is_main,revision,effective_at,operator_id,difficulty)
+                    VALUES (?,?,?,?,?,?,?)
+                    """, task, member, member == members.getFirst(), revision, at, actor, difficulty);
+        }
     }
 
     private long appendPlan(long project, long actor, LocalDateTime at, boolean created) {

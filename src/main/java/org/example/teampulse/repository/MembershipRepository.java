@@ -9,5 +9,6 @@ public interface MembershipRepository {
     Optional<Team> team(long projectId, long id);
     long create(long projectId, String name);
     long add(long teamId, long accountId);
+    boolean deactivate(long teamId, long memberId);
     boolean change(long teamId, long version, Long leaderId);
 }

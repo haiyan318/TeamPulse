@@ -266,6 +266,122 @@ class CollaborationTests {
     }
 
     @Test
+    void guardedStatusTransitionsKeepIndependentHistory() throws Exception {
+        var teacher = actor("TEACHER");
+        var owner = actor("STUDENT");
+        var viewer = actor("STUDENT");
+        long pid = createProject(teacher, course(teacher));
+        String base = "/projects/" + pid + "/teams";
+        var group = call(teacher, "POST", base, Map.of("name", "状态组",
+                "usernames", List.of(owner.username, viewer.username)), 200);
+        long member = group.at("/members/0/id").asLong();
+        String tasks = base + "/" + group.get("id").asLong() + "/tasks";
+        long id = call(teacher, "POST", tasks, task(member), 200).get("id").asLong();
+        String detail = tasks + "/" + id;
+        String path = detail + "/status";
+        var start = Map.of("target", "IN_PROGRESS", "rowVersion", 1);
+        call(viewer, "POST", path, start, 403);
+        call(owner, "POST", path, Map.of("target", "DONE", "rowVersion", 1), 409);
+        var started = call(owner, "POST", path, start, 200);
+        assertEquals("IN_PROGRESS", started.at("/task/status").asString());
+        call(owner, "POST", path, start, 409);
+        call(owner, "POST", path, Map.of("target", "REVIEWING", "rowVersion", 2), 409);
+        call(owner, "POST", path, Map.of("target", "PAUSED", "rowVersion", 2), 400);
+        call(owner, "POST", path, Map.of("target", "PAUSED", "rowVersion", 2, "reason","设备维护"), 200);
+        long pre = call(teacher, "POST", tasks, task(member), 200).get("id").asLong();
+        jdbc.update("INSERT INTO task_dependency(project_id,pre_task_id,task_id,created_by) VALUES (?,?,?,?)",
+                pid, pre, id, teacher.id);
+        var resume = Map.of("target", "IN_PROGRESS", "rowVersion", 3);
+        call(owner, "POST", path, resume, 409);
+        var paused = call(owner, "GET", detail, null, 200);
+        assertEquals("PAUSED", paused.at("/task/status").asString());
+        assertTrue(paused.get("blocked").asBoolean());
+        assertEquals("设备维护", paused.at("/history/0/reason").asString());
+        assertEquals(3, paused.get("history").size());
+        jdbc.update("DELETE FROM task_dependency WHERE task_id=?", id);
+        call(owner, "POST", path, resume, 200);
+        var cancel = Map.of("target", "CANCELLED", "rowVersion", 4, "reason", "范围调整");
+        call(owner, "POST", path, cancel, 403);
+        call(teacher, "POST", path, cancel, 200);
+        var restored = call(teacher, "POST", path,
+                Map.of("target", "NOT_STARTED", "rowVersion", 5, "reason", "重新排期"), 200);
+        assertEquals(6, restored.get("history").size());
+        assertEquals("CANCELLED", restored.at("/history/0/fromStatus").asString());
+        assertEquals(teacher.id, restored.at("/history/0/operatorId").asLong());
+        call(teacher, "POST", "/projects/" + pid + "/close", Map.of("version",1), 200);
+        call(teacher, "POST", path, Map.of("target","IN_PROGRESS","rowVersion",6), 409);
+        assertEquals(0, call(owner, "GET", detail, null, 200).get("allowed").size());
+    }
+
+    @Test
+    void restoringCancelledTaskAfterDepartureRequiresAnActiveSuccessor() throws Exception {
+        var teacher = actor("TEACHER");
+        var outgoing = actor("STUDENT");
+        var next = actor("STUDENT");
+        String base = "/projects/" + createProject(teacher, course(teacher)) + "/teams";
+        var group = call(teacher, "POST", base, Map.of("name", "恢复组",
+                "usernames", List.of(outgoing.username, next.username)), 200);
+        long from = group.at("/members/0/id").asLong();
+        long to = group.at("/members/1/id").asLong();
+        String team = base + "/" + group.get("id").asLong();
+        String tasks = team + "/tasks";
+        String task = tasks + "/" + call(teacher, "POST", tasks, task(from), 200).get("id").asLong();
+        call(teacher, "POST", task + "/status", Map.of("target","CANCELLED","rowVersion",1,"reason","延期"), 200);
+        call(teacher, "POST", team + "/members/" + from + "/leave", Map.of("version",1,"assignments",List.of()), 200);
+        call(teacher, "POST", task + "/status", Map.of("target","NOT_STARTED","rowVersion",2,
+                "reason","重启","successorMemberId",from), 400);
+        assertEquals("CANCELLED", call(teacher, "GET", task, null, 200).at("/task/status").asString());
+        var restored = call(teacher, "POST", task + "/status", Map.of("target","NOT_STARTED","rowVersion",2,
+                "reason","重启","successorMemberId",to), 200);
+        assertEquals("NOT_STARTED", restored.at("/task/status").asString());
+        assertEquals(to, restored.at("/task/assignments/0/memberId").asLong());
+        assertEquals(3, restored.get("history").size());
+    }
+
+    @Test
+    void incompleteOrStaleHandoverPreservesMembershipAndEveryOriginalAssignment() throws Exception {
+        var teacher = actor("TEACHER");
+        var outgoing = actor("STUDENT");
+        var next = actor("STUDENT");
+        long pid = createProject(teacher, course(teacher));
+        String base = "/projects/" + pid + "/teams";
+        var group = call(teacher, "POST", base, Map.of("name", "交接组",
+                "usernames", List.of(outgoing.username, next.username)), 200);
+        long from = group.at("/members/0/id").asLong();
+        long to = group.at("/members/1/id").asLong();
+        String team = base + "/" + group.get("id").asLong();
+        String tasks = team + "/tasks";
+        String member = team + "/members/" + from;
+        var input = task(from);
+        input.put("participants", List.of(to));
+        long a = call(teacher, "POST", tasks, input, 200).get("id").asLong();
+        long b = call(teacher, "POST", tasks, task(from), 200).get("id").asLong();
+        assertEquals(2, call(teacher, "GET", member + "/handover", null, 200).get("tasks").size());
+        var first = Map.of("taskId", a, "successorMemberId", to, "taskVersion", 1);
+        var last = Map.of("taskId", b, "successorMemberId", to, "taskVersion", 1);
+        var valid = Map.of("version", 1, "assignments", List.of(first, last));
+        call(outgoing, "POST", member + "/leave", valid, 403);
+        call(teacher, "POST", member + "/leave", Map.of("version", 1, "assignments", List.of(first)), 400);
+        call(teacher, "POST", member + "/leave", Map.of("version", 1, "assignments", List.of(first,
+                Map.of("taskId", b, "successorMemberId", from, "taskVersion", 1))), 400);
+        call(next, "POST", tasks + "/" + a + "/status", Map.of("target","IN_PROGRESS","rowVersion",1), 200);
+        call(teacher, "POST", member + "/leave", valid, 409);
+        var current = Map.of("taskId", a, "successorMemberId", to, "taskVersion", 2);
+        call(teacher, "POST", member + "/leave", Map.of("version", 1, "assignments", List.of(current,
+                Map.of("taskId", b, "successorMemberId", to, "taskVersion", 9))), 409);
+        assertEquals(2, call(outgoing, "GET", tasks + "/open/" + from, null, 200).size());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM task_handover WHERE from_member_id=?", Integer.class, from));
+        var after = call(teacher, "POST", member + "/leave",
+                Map.of("version", 1, "assignments", List.of(current,last)), 200);
+        assertEquals(1, after.get("members").size());
+        call(outgoing, "GET", tasks, null, 403);
+        assertEquals(2, call(next, "GET", tasks + "/open/" + to, null, 200).size());
+        assertEquals(1, call(next, "GET", tasks + "/" + a, null, 200).at("/task/assignments").size());
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM task_handover WHERE from_member_id=?", Integer.class, from));
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM task_assignment WHERE member_id=? AND is_main", Integer.class, from));
+    }
+
+    @Test
     void versionedChangesAndCloseKeepMilestones() throws Exception {
         var teacher = actor("TEACHER");
         long pid = createProject(teacher, course(teacher));

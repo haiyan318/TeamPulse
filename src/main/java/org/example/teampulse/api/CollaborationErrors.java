@@ -10,7 +10,8 @@ import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 
-@RestControllerAdvice(assignableTypes = {CourseController.class, GroupController.class, TaskController.class})
+@RestControllerAdvice(assignableTypes = {CourseController.class, GroupController.class, TaskController.class,
+        TaskStatusController.class})
 class CollaborationErrors {
     @ExceptionHandler(CollaborationException.class)
     ResponseEntity<ApiResponse<Void>> business(CollaborationException error) {

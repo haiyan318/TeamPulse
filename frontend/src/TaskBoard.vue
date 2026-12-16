@@ -28,6 +28,40 @@ const url = '/projects/' + props.projectId + '/teams/' + props.team.id + '/tasks
 const board = ref<HTMLDialogElement>()
 const tasks = ref<Task[]>([])
 const selected = ref<Task>()
+type Change = { id: number, fromStatus: Status | null, toStatus: Status, operator: string, changedAt: string, reason: string }
+type Detail = { task: Task, allowed: Status[], blocked: boolean, history: Change[] }
+const detail = ref<Detail>()
+const reason = ref('')
+const target = ref<Status | ''>('')
+const successor = ref<number>()
+const needsOwner = computed(() => target.value === 'NOT_STARTED' && selected.value &&
+  !members.value.some(m => m.id === owner(selected.value!).memberId))
+const actions: Partial<Record<Status, string>> = { NOT_STARTED: '恢复至未开始', IN_PROGRESS: '开始任务',
+  PAUSED: '暂停任务', CANCELLED: '取消任务' }
+
+function display(value: Detail) {
+  selected.value = value.task
+  detail.value = value
+  tasks.value = tasks.value.map(t => t.id === value.task.id ? value.task : t)
+  reason.value = ''
+  target.value = ''
+  successor.value = undefined
+}
+
+function inspect(task: Task) {
+  void perform(async () => display(await request<Detail>(url + '/' + task.id)))
+}
+
+function changeStatus() {
+  const task = selected.value
+  if (!task || !target.value) return
+  void perform(async () => {
+    display(await request<Detail>(url + '/' + task.id + '/status', 'POST',
+      { target: target.value, reason: reason.value, rowVersion: task.rowVersion,
+        successorMemberId: needsOwner.value ? successor.value : undefined }))
+    notice.value = '任务状态已更新'
+  })
+}
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -57,7 +91,8 @@ function start(task?: Task) {
   error.value = notice.value = ''
   editId.value = task?.id || 0
   form.value = task ? { ...emptyForm(), ...task.details, ownerId: owner(task).memberId,
-    rowVersion: task.rowVersion, participants: task.assignments.filter(a => !a.main).map(a => a.memberId) } : emptyForm()
+    rowVersion: task.rowVersion, participants: task.assignments
+      .filter(a => !a.main && members.value.some(m => m.id === a.memberId)).map(a => a.memberId) } : emptyForm()
   selected.value = undefined
   editing.value = true
 }
@@ -132,7 +167,9 @@ onUnmounted(() => board.value?.close())
         <button class="link" :disabled="busy" @click="back">{{ editing || selected ? '返回看板' : '关闭看板' }}</button>
       </div>
       <p v-if="busy || notice" role="status" class="notice">{{ busy ? '处理中…' : notice }}</p>
-      <p v-if="error" class="error" role="alert">{{ error }}</p>
+    <p v-if="error" class="error" role="alert">{{ error }}
+      <button v-if="selected" class="link" @click="inspect(selected)">重新读取</button>
+    </p>
       <form v-if="editing" @submit.prevent="save">
         <fieldset class="task-fields" :disabled="busy">
           <label class="wide">任务名称<input v-model.trim="form.name" maxlength="128" required></label>
@@ -174,7 +211,37 @@ onUnmounted(() => board.value?.close())
           <dt>预计工时</dt><dd>{{ selected.details.estHours }} 小时</dd>
           <dt>计划工期</dt><dd>{{ selected.details.plannedDays ? selected.details.plannedDays + ' 个工作日' : '未指定' }}</dd>
         </dl>
-        <button v-if="canWrite && selected.status === 'NOT_STARTED'" class="primary" @click="start(selected)">编辑任务</button>
+        <button v-if="canWrite && selected.status === 'NOT_STARTED'" class="secondary" :disabled="busy" @click="start(selected)">编辑任务</button>
+        <template v-if="detail">
+          <p v-if="detail.blocked" class="blocked">依赖受阻 · 前置任务尚未完成</p>
+          <form v-if="detail.allowed.length" class="status-change" @submit.prevent="changeStatus">
+            <label>更新状态
+              <select v-model="target" :disabled="busy" required>
+                <option value="" disabled>选择操作</option>
+                <option v-for="s in detail.allowed" :key="s" :value="s">
+                  {{ selected.status === 'PAUSED' && s === 'IN_PROGRESS' ? '恢复进行' : actions[s] }}
+                </option>
+              </select>
+            </label>
+            <label v-if="needsOwner">原负责人已失效，请选择承接人
+              <select v-model="successor" :disabled="busy" required>
+                <option disabled :value="undefined">选择有效成员</option>
+                <option v-for="m in members" :key="m.id" :value="m.id">{{ m.username }}</option>
+              </select>
+            </label>
+            <label>变更原因<input v-model.trim="reason" :disabled="busy" maxlength="255"
+              :required="target !== 'IN_PROGRESS'" :placeholder="target === 'IN_PROGRESS' ? '选填' : '请说明原因'"></label>
+            <button class="primary" :disabled="busy || !target || (needsOwner && !successor)">确认更新</button>
+          </form>
+          <h3>状态历史</h3>
+          <ol class="timeline">
+            <li v-for="event in detail.history" :key="event.id">
+              <strong>{{ event.fromStatus ? labels[event.fromStatus] + ' → ' : '' }}{{ labels[event.toStatus] }}</strong>
+              <p>{{ event.operator }} · {{ event.changedAt }}</p>
+              <span v-if="event.reason">{{ event.reason }}</span>
+            </li>
+          </ol>
+        </template>
       </section>
       <template v-else>
         <div class="filters">
@@ -194,7 +261,7 @@ onUnmounted(() => board.value?.close())
           <section v-for="col in columns" :key="col.key" class="lane" :data-state="col.key">
             <h3>{{ col.name }} <b>{{ col.items.length }}</b></h3>
             <p v-if="!col.items.length">{{ busy ? '加载中…' : '暂无任务' }}</p>
-            <button v-for="t in col.items" :key="t.id" class="task-card" @click="selected = t; notice = ''">
+            <button v-for="t in col.items" :key="t.id" class="task-card" :disabled="busy" @click="inspect(t)">
               <span>T{{ t.id }} <small :class="{ urgent: t.details.priority === 3 }">{{ priorities[t.details.priority] }}优先级</small></span>
               <strong>{{ t.details.name }}</strong>
               <span>{{ owner(t).username }} · {{ t.details.estHours }} h</span>

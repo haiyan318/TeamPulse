@@ -62,6 +62,14 @@ class JdbcMembershipRepository implements MembershipRepository {
     }
 
     @Override
+    public boolean deactivate(long teamId, long memberId) {
+        return db.jdbc.update("""
+                UPDATE membership SET left_at=CURRENT_TIMESTAMP(6),group_role='MEMBER'
+                WHERE team_id=? AND id=? AND left_at IS NULL
+                """, teamId, memberId) == 1;
+    }
+
+    @Override
     public boolean change(long teamId, long version, Long leaderId) {
         if (db.jdbc.update("UPDATE team SET leader_id=?,version=version+1 WHERE id=? AND version=?",
                 leaderId, teamId, version) != 1) return false;
