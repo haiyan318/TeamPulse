@@ -116,6 +116,8 @@ class CollaborationTests {
         var leader = Map.of("memberId", m1, "version", 1);
         call(teacher, "PUT", "/projects/" + other + "/teams/" + id + "/leader", leader, 403);
         call(teacher, "PUT", team2 + "/leader", Map.of("memberId", m1, "version", 2), 403);
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () ->
+                jdbc.update("UPDATE team SET leader_id=? WHERE id=?", m1, second.get("id").asLong()));
         String route = path + "/" + id + "/leader";
         call(teacher, "PUT", route, leader, 200);
         call(a, "PUT", team2 + "/leader", leader, 403);
@@ -144,7 +146,7 @@ class CollaborationTests {
         var teacher = actor("TEACHER");
         var student = actor("STUDENT");
         String path = "/projects/" + createProject(teacher, course(teacher)) + "/teams";
-        for (String invalid : List.of(student.username, teacher.username, "missing")) {
+        for (String invalid : List.of(student.username, teacher.username, "missing", "异常\t用户")) {
             call(teacher, "POST", path, Map.of("name", "失败", "usernames", List.of(student.username, invalid)), 400);
         }
         assertEquals(0, call(teacher, "GET", path, null, 200).get("items").size());

@@ -13,6 +13,7 @@ services:
       - ./src/main/resources/db/001_user_account.sql:/docker-entrypoint-initdb.d/001_user_account.sql:ro
       - ./src/main/resources/db/002_course_project.sql:/docker-entrypoint-initdb.d/002_course_project.sql:ro
       - ./src/main/resources/db/003_team_membership.sql:/docker-entrypoint-initdb.d/003_team_membership.sql:ro
+      - ./src/main/resources/db/003b_leader_fk.sql:/docker-entrypoint-initdb.d/003b_leader_fk.sql:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
       interval: 5s

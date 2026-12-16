@@ -62,7 +62,9 @@ public class GroupService {
     }
 
     private long student(String username) {
-        return auth.activeStudent(required(username, 64, "学生用户名")).orElseThrow(() ->
+        String name = required(username, 64, "学生用户名");
+        check(name.codePoints().noneMatch(Character::isISOControl), "学生用户名不能包含控制字符");
+        return auth.activeStudent(name).orElseThrow(() ->
                 new CollaborationException(Code.INVALID_INPUT, "请核对用户名，成员须为已启用的学生")).id();
     }
 
