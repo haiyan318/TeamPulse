@@ -114,6 +114,7 @@ class JdbcTaskRepository implements TaskRepository {
                 UPDATE project SET current_plan_version_id=?, schedule_state_version=schedule_state_version+?
                 WHERE id=?
                 """, plan, created ? 1 : 0, project);
+        jdbc.update("UPDATE critical_path_snapshot SET snapshot_status='EXPIRED' WHERE project_id=? AND snapshot_status='VALID'", project);
         return plan;
     }
 

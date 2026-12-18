@@ -17,22 +17,26 @@ public class TaskStatusService {
     private final ProjectRepository projects;
     private final TaskRepository tasks;
     private final HistoryRepository history;
+    private final SchedulePlanService schedules;
 
     public TaskStatusService(GroupService groups, ProjectRepository projects, TaskRepository tasks,
-                             HistoryRepository history) {
+                             HistoryRepository history, SchedulePlanService schedules) {
         this.groups = groups;
         this.projects = projects;
         this.tasks = tasks;
         this.history = history;
+        this.schedules = schedules;
     }
 
     public record Change(TaskStatus target, long rowVersion, String reason, Long successorMemberId) {}
-    public record Detail(Task task, List<TaskStatusHistory> history, boolean blocked, List<TaskStatus> allowed) {}
+    public record Detail(Task task, List<TaskStatusHistory> history, boolean blocked,
+                         TaskDependency.BlockingInfo blockingInfo, List<TaskStatus> allowed) {}
 
     public Detail detail(AccountProfile actor, long projectId, long teamId, long taskId) {
         var team = groups.visibleTeam(actor, projectId, teamId);
         var task = tasks.find(teamId, taskId).orElseThrow(CollaborationException::denied);
-        boolean blocked = history.blocked(taskId);
+        var blockingInfo = schedules.blockingForTask(projectId, taskId);
+        boolean blocked = blockingInfo.blocked();
         boolean writable = projects.project(projectId, false).orElseThrow().isEditable();
         List<TaskStatus> allowed = writable && canOperate(actor, team, task)
                 ? targets(task.status()).stream()
@@ -40,7 +44,7 @@ public class TaskStatusService {
                     .filter(t -> manager(actor, team) || (t != CANCELLED && task.status() != CANCELLED))
                     .filter(t -> !blocked || !needsDependencies(t)).toList()
                 : List.of();
-        return new Detail(task, history.history(taskId), blocked, allowed);
+        return new Detail(task, history.history(taskId), blocked, blockingInfo, allowed);
     }
 
     private static boolean manager(AccountProfile actor, Team team) {
@@ -112,5 +116,19 @@ public class TaskStatusService {
             tasks.handover(restored, owner, successor, actor.id());
         }
         return detail(actor, projectId, teamId, taskId);
+    }
+
+    // R07 受控入口：仅由审核服务在同一事务内调用，保持状态写入单点约束（图 3-26、3-39、3-43）。
+    long transitionByReview(Task before, TaskStatus target, long operatorId, String reason, long evidenceId) {
+        if (!targets(before.status()).contains(target) || !needsReview(before.status(), target)) {
+            throw new CollaborationException(Code.CONFLICT, "当前状态不允许此审核流转，请刷新任务");
+        }
+        if (needsDependencies(target) && history.blocked(before.id())) {
+            throw new CollaborationException(Code.CONFLICT, "前置任务尚未完成，暂不能提交审核");
+        }
+        if (!history.transition(before, target, operatorId, reason, evidenceId)) {
+            throw conflict();
+        }
+        return before.rowVersion() + 1;
     }
 }

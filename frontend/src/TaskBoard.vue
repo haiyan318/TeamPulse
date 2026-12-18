@@ -2,6 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ApiError, request } from './auth'
 import './board.css'
+import WorkLogPanel from './WorkLogPanel.vue'
+import EvidenceReviewPanel from './EvidenceReviewPanel.vue'
 
 type Member = { id: number, accountId: number, username: string, groupRole: string, active: boolean }
 type Team = { id: number, name: string, members: Member[] }
@@ -16,21 +18,36 @@ const labels = {
 }
 type Status = keyof typeof labels
 type Task = { id: number, details: Details, status: Status, assignments: Assignment[], rowVersion: number }
+type BlockingInfo = {
+  taskId: number, blocked: boolean, reasonType: 'NONE' | 'PRE_TASK_INCOMPLETE' | 'PRE_TASK_CANCELLED',
+  blockingPreTaskIds: number[], preTaskOwners: Record<string, string>,
+  affectedDownstreamTaskIds: number[], reasonText: string
+}
+type DepEdge = { id: number, preTaskId: number, taskId: number }
+type DepTaskNode = { id: number, teamId: number, name: string, status: Status }
+type DepOverview = { depVersion: number, allowCrossTeamRef: boolean, edges: DepEdge[], tasks: DepTaskNode[] }
+
 const statuses = Object.keys(labels) as Status[]
 const priorities = ['默认', '低', '中', '高']
 const props = defineProps<{ projectId: number, projectName: string, team: Team, accountId: number,
   closed: boolean, teacher: boolean }>()
 const emit = defineEmits<{ close: [], expired: [] }>()
 const members = computed(() => props.team.members.filter(m => m.active))
-const canWrite = computed(() => !props.closed && (props.teacher ||
-  members.value.some(m => m.accountId === props.accountId && m.groupRole === 'LEADER')))
+const isLeader = computed(() => members.value.some(m => m.accountId === props.accountId && m.groupRole === 'LEADER'))
+const canWrite = computed(() => !props.closed && (props.teacher || isLeader.value))
+const canManageTask = computed(() => props.teacher || isLeader.value)
 const url = '/projects/' + props.projectId + '/teams/' + props.team.id + '/tasks'
 const board = ref<HTMLDialogElement>()
 const tasks = ref<Task[]>([])
 const selected = ref<Task>()
+const activeTab = ref<'status' | 'worklog' | 'evidence'>('status')
+
 type Change = { id: number, fromStatus: Status | null, toStatus: Status, operator: string, changedAt: string, reason: string }
-type Detail = { task: Task, allowed: Status[], blocked: boolean, history: Change[] }
+type Detail = { task: Task, allowed: Status[], blocked: boolean, blockingInfo?: BlockingInfo, history: Change[] }
 const detail = ref<Detail>()
+const depData = ref<DepOverview>()
+const newPreTaskId = ref(0)
+
 const reason = ref('')
 const target = ref<Status | ''>('')
 const successor = ref<number>()
@@ -38,6 +55,39 @@ const needsOwner = computed(() => target.value === 'NOT_STARTED' && selected.val
   !members.value.some(m => m.id === owner(selected.value!).memberId))
 const actions: Partial<Record<Status, string>> = { NOT_STARTED: '恢复至未开始', IN_PROGRESS: '开始任务',
   PAUSED: '暂停任务', CANCELLED: '取消任务' }
+
+const canRecordSelected = computed(() => {
+  const t = selected.value
+  if (!t) return false
+  if (canManageTask.value) return true
+  const me = members.value.find(m => m.accountId === props.accountId)
+  return !!me && t.assignments.some(a => a.memberId === me.id)
+})
+
+const currentPreEdges = computed(() => {
+  const t = selected.value
+  if (!t || !depData.value) return []
+  return depData.value.edges.filter(e => e.taskId === t.id)
+})
+
+const depTaskMap = computed(() => {
+  const map: Record<number, DepTaskNode> = {}
+  for (const t of depData.value?.tasks || []) map[t.id] = t
+  return map
+})
+
+const candidatePreTasks = computed(() => {
+  const t = selected.value
+  if (!t || !depData.value) return []
+  const existing = new Set(currentPreEdges.value.map(e => e.preTaskId))
+  return depData.value.tasks.filter(n =>
+    n.id !== t.id && n.status !== 'CANCELLED' && !existing.has(n.id) &&
+    (depData.value!.allowCrossTeamRef || n.teamId === props.team.id))
+})
+
+async function loadDependencies() {
+  depData.value = await request<DepOverview>(`/projects/${props.projectId}/dependencies`)
+}
 
 function display(value: Detail) {
   selected.value = value.task
@@ -48,8 +98,41 @@ function display(value: Detail) {
   successor.value = undefined
 }
 
-function inspect(task: Task) {
-  void perform(async () => display(await request<Detail>(url + '/' + task.id)))
+function inspect(task: Task, keepTab = false) {
+  if (!keepTab) activeTab.value = 'status'
+  void perform(async () => {
+    display(await request<Detail>(url + '/' + task.id))
+    await loadDependencies()
+  })
+}
+
+function addDependency() {
+  const task = selected.value
+  if (!task || !newPreTaskId.value || !depData.value) return
+  void perform(async () => {
+    const res = await request<{ notice: string, warnings: string[], analysisStatus: string }>(
+      `/projects/${props.projectId}/dependencies`, 'POST', {
+        preTaskId: newPreTaskId.value, taskId: task.id, expectedDepVersion: depData.value!.depVersion
+      })
+    newPreTaskId.value = 0
+    display(await request<Detail>(url + '/' + task.id))
+    await loadDependencies()
+    const extra = res.warnings?.length ? '（' + res.warnings.join('；') + '）' : ''
+    notice.value = res.notice + extra
+  })
+}
+
+function removeDependency(preTaskId: number) {
+  const task = selected.value
+  if (!task || !depData.value) return
+  void perform(async () => {
+    const res = await request<{ notice: string }>(`/projects/${props.projectId}/dependencies`, 'DELETE', {
+      preTaskId, taskId: task.id, expectedDepVersion: depData.value!.depVersion
+    })
+    display(await request<Detail>(url + '/' + task.id))
+    await loadDependencies()
+    notice.value = res.notice
+  })
 }
 
 function changeStatus() {
@@ -59,9 +142,11 @@ function changeStatus() {
     display(await request<Detail>(url + '/' + task.id + '/status', 'POST',
       { target: target.value, reason: reason.value, rowVersion: task.rowVersion,
         successorMemberId: needsOwner.value ? successor.value : undefined }))
+    await loadDependencies()
     notice.value = '任务状态已更新'
   })
 }
+
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -167,9 +252,9 @@ onUnmounted(() => board.value?.close())
         <button class="link" :disabled="busy" @click="back">{{ editing || selected ? '返回看板' : '关闭看板' }}</button>
       </div>
       <p v-if="busy || notice" role="status" class="notice">{{ busy ? '处理中…' : notice }}</p>
-    <p v-if="error" class="error" role="alert">{{ error }}
-      <button v-if="selected" class="link" @click="inspect(selected)">重新读取</button>
-    </p>
+      <p v-if="error" class="error" role="alert">{{ error }}
+        <button v-if="selected" class="link" @click="inspect(selected, true)">重新读取</button>
+      </p>
       <form v-if="editing" @submit.prevent="save">
         <fieldset class="task-fields" :disabled="busy">
           <label class="wide">任务名称<input v-model.trim="form.name" maxlength="128" required></label>
@@ -211,9 +296,20 @@ onUnmounted(() => board.value?.close())
           <dt>预计工时</dt><dd>{{ selected.details.estHours }} 小时</dd>
           <dt>计划工期</dt><dd>{{ selected.details.plannedDays ? selected.details.plannedDays + ' 个工作日' : '未指定' }}</dd>
         </dl>
-        <button v-if="canWrite && selected.status === 'NOT_STARTED'" class="secondary" :disabled="busy" @click="start(selected)">编辑任务</button>
-        <template v-if="detail">
-          <p v-if="detail.blocked" class="blocked">依赖受阻 · 前置任务尚未完成</p>
+        <div class="btn-row" style="margin-bottom:1rem">
+          <button v-if="canWrite && selected.status === 'NOT_STARTED'" class="secondary" :disabled="busy" @click="start(selected)">编辑任务</button>
+        </div>
+
+        <nav class="detail-tabs" aria-label="任务详情分区">
+          <button type="button" :class="['tab', { active: activeTab === 'status' }]" @click="activeTab = 'status'">状态与前置依赖</button>
+          <button type="button" :class="['tab', { active: activeTab === 'worklog' }]" @click="activeTab = 'worklog'">工作记录</button>
+          <button type="button" :class="['tab', { active: activeTab === 'evidence' }]" @click="activeTab = 'evidence'">成果与审核</button>
+        </nav>
+
+        <template v-if="activeTab === 'status' && detail">
+          <p v-if="detail.blocked" class="blocked">
+            依赖受阻 · {{ detail.blockingInfo?.reasonText || '前置任务尚未完成' }}
+          </p>
           <form v-if="detail.allowed.length" class="status-change" @submit.prevent="changeStatus">
             <label>更新状态
               <select v-model="target" :disabled="busy" required>
@@ -233,6 +329,36 @@ onUnmounted(() => board.value?.close())
               :required="target !== 'IN_PROGRESS'" :placeholder="target === 'IN_PROGRESS' ? '选填' : '请说明原因'"></label>
             <button class="primary" :disabled="busy || !target || (needsOwner && !successor)">确认更新</button>
           </form>
+
+          <section v-if="depData" class="item-box">
+            <div class="item-head">
+              <strong>前置依赖（depVersion={{ depData.depVersion }}）</strong>
+              <span class="meta">{{ depData.allowCrossTeamRef ? '允许同项目跨组引用' : '仅限本组前置' }}</span>
+            </div>
+            <p v-if="!currentPreEdges.length" class="meta">当前任务暂无前置任务。</p>
+            <ul v-else class="mini-list">
+              <li v-for="edge in currentPreEdges" :key="edge.id" class="dep-row">
+                <span>
+                  T{{ edge.preTaskId }} · {{ depTaskMap[edge.preTaskId]?.name || '前置任务' }}
+                  （{{ depTaskMap[edge.preTaskId] ? labels[depTaskMap[edge.preTaskId].status] : '-' }}）
+                </span>
+                <button v-if="canWrite" type="button" class="link danger" :disabled="busy"
+                  @click="removeDependency(edge.preTaskId)">移除依赖</button>
+              </li>
+            </ul>
+            <form v-if="canWrite && selected.status !== 'CANCELLED'" class="status-change" @submit.prevent="addDependency">
+              <label>添加前置任务
+                <select v-model="newPreTaskId" :disabled="busy" required>
+                  <option :value="0" disabled>选择前置任务</option>
+                  <option v-for="cand in candidatePreTasks" :key="cand.id" :value="cand.id">
+                    T{{ cand.id }} · {{ cand.name }}（{{ labels[cand.status] }}）
+                  </option>
+                </select>
+              </label>
+              <button class="secondary" :disabled="busy || !newPreTaskId">添加前置</button>
+            </form>
+          </section>
+
           <h3>状态历史</h3>
           <ol class="timeline">
             <li v-for="event in detail.history" :key="event.id">
@@ -242,6 +368,17 @@ onUnmounted(() => board.value?.close())
             </li>
           </ol>
         </template>
+
+        <WorkLogPanel v-else-if="activeTab === 'worklog'"
+          :project-id="projectId" :team-id="team.id" :task-id="selected.id" :account-id="accountId"
+          :can-record="canRecordSelected" :can-verify="canManageTask" :closed="closed"
+          :cancelled="selected.status === 'CANCELLED'" @expired="emit('expired')" />
+
+        <EvidenceReviewPanel v-else-if="activeTab === 'evidence'"
+          :project-id="projectId" :team-id="team.id" :task-id="selected.id"
+          :task-status="selected.status" :task-row-version="selected.rowVersion"
+          :account-id="accountId" :can-submit="canRecordSelected" :can-review="canManageTask"
+          :teacher="teacher" :closed="closed" @expired="emit('expired')" @updated="inspect(selected, true)" />
       </section>
       <template v-else>
         <div class="filters">
