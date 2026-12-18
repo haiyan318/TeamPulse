@@ -51,7 +51,9 @@ class JdbcTaskRepository implements TaskRepository {
     }
 
     @Override
-    public void handover(Task task, long from, long to, long actor) {
+    public void reviseAssignments(Task task, List<Long> members, long actor) {
+        long from = task.ownerId();
+        long to = members.getFirst();
         if (jdbc.update("""
                 UPDATE task SET owner_id=?,row_version=row_version+1
                 WHERE id=? AND team_id=? AND row_version=? AND owner_id=? AND status NOT IN ('DONE','CANCELLED')
@@ -59,13 +61,9 @@ class JdbcTaskRepository implements TaskRepository {
             throw org.example.teampulse.application.collaboration.CollaborationException.conflict();
         }
         long revision = task.rowVersion() + 1;
-        var members = new ArrayList<Long>();
-        members.add(to);
-        for (var member : task.assignments()) {
-            if (member.memberId() != from && member.memberId() != to) members.add(member.memberId());
-        }
         var at = LocalDateTime.now(ZoneId.of("Asia/Shanghai")).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         insertAssignments(task.id(), actor, revision, members, task.details().difficulty(), at);
+        if (from == to) return;
         jdbc.update("""
                 INSERT INTO task_handover(task_id,from_member_id,to_member_id,operator_id,task_version,changed_at)
                 VALUES (?,?,?,?,?,?)
@@ -97,6 +95,17 @@ class JdbcTaskRepository implements TaskRepository {
         }
     }
 
+    @Override
+    public void ensureCurrentPlan(long project, long restoredTask, long actor) {
+        boolean included = Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM project p JOIN schedule_plan_item i
+                    ON i.plan_version_id=p.current_plan_version_id AND i.project_id=p.id
+                    WHERE p.id=? AND i.task_id=?)
+                """, Boolean.class, project, restoredTask));
+        // 恢复已递增状态版本。只在当前计划缺少该任务时追加全量快照，旧版本保持原样。
+        if (!included) appendPlan(project, actor, LocalDateTime.now(ZoneId.of("Asia/Shanghai")), false);
+    }
+
     private long appendPlan(long project, long actor, LocalDateTime at, boolean created) {
         long next = jdbc.queryForObject("""
                 SELECT COALESCE(MAX(version_no),0)+1 FROM schedule_plan_version WHERE project_id=?
@@ -126,6 +135,7 @@ class JdbcTaskRepository implements TaskRepository {
             JOIN task_assignment a ON a.task_id=t.id AND a.revision=(
                 SELECT MAX(r.revision) FROM task_assignment r WHERE r.task_id=t.id)
             JOIN membership m ON a.member_id=m.id JOIN user_account u ON u.id=m.account_id
+            WHERE a.is_main OR t.status IN ('DONE','CANCELLED') OR m.left_at IS NULL
             ORDER BY t.due_date,t.id,a.is_main DESC,a.id
             """;
 
@@ -158,12 +168,21 @@ class JdbcTaskRepository implements TaskRepository {
 
     @Override
     public List<Long> openTaskIds(long team, long member) {
+        return openAssignments(team, member, true);
+    }
+
+    @Override
+    public List<Long> participatingTaskIds(long team, long member) {
+        return openAssignments(team, member, false);
+    }
+
+    private List<Long> openAssignments(long team, long member, boolean main) {
         return jdbc.queryForList("""
                 SELECT t.id FROM task t JOIN task_assignment a ON a.task_id=t.id
-                WHERE t.team_id=? AND t.status NOT IN ('CANCELLED','DONE') AND a.member_id=? AND a.is_main
+                WHERE t.team_id=? AND t.status NOT IN ('CANCELLED','DONE') AND a.member_id=? AND a.is_main=?
                 AND a.revision=(SELECT MAX(r.revision) FROM task_assignment r WHERE r.task_id=t.id)
                 ORDER BY t.id
-                """, Long.class, team, member);
+                """, Long.class, team, member, main);
     }
 
     @Override

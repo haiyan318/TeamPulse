@@ -110,8 +110,7 @@ public class TaskService {
     }
 
     private List<Long> assignments(Command c, Team team) {
-        Set<Long> active = new HashSet<>();
-        for (var m : team.members()) if (m.active()) active.add(m.id());
+        Set<Long> active = team.activeMemberIds();
         check(active.contains(c.ownerId()), "负责人须为本组有效成员");
         var participants = new TreeSet<Long>();
         if (c.participants() != null) {

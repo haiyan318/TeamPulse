@@ -306,6 +306,7 @@ class CollaborationTests {
         var restored = call(teacher, "POST", path,
                 Map.of("target", "NOT_STARTED", "rowVersion", 5, "reason", "重新排期"), 200);
         assertEquals(6, restored.get("history").size());
+        assertEquals(2, count("schedule_plan_version", pid));
         assertEquals("CANCELLED", restored.at("/history/0/fromStatus").asString());
         assertEquals(teacher.id, restored.at("/history/0/operatorId").asLong());
         call(teacher, "POST", "/projects/" + pid + "/close", Map.of("version",1), 200);
@@ -379,6 +380,97 @@ class CollaborationTests {
         assertEquals(1, call(next, "GET", tasks + "/" + a, null, 200).at("/task/assignments").size());
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM task_handover WHERE from_member_id=?", Integer.class, from));
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM task_assignment WHERE member_id=? AND is_main", Integer.class, from));
+    }
+
+    @Test
+    void leavingParticipantDropsOutOfCurrentWorkButRemainsInHistory() throws Exception {
+        var teacher = actor("TEACHER");
+        var owner = actor("STUDENT");
+        var participant = actor("STUDENT");
+        var next = actor("STUDENT");
+        long pid = createProject(teacher, course(teacher));
+        String base = "/projects/" + pid + "/teams";
+        var group = call(teacher, "POST", base, Map.of("name", "分工组",
+                "usernames", List.of(owner.username, participant.username, next.username)), 200);
+        long from = group.at("/members/0/id").asLong();
+        long leaving = group.at("/members/1/id").asLong();
+        long to = group.at("/members/2/id").asLong();
+        String team = base + "/" + group.get("id").asLong();
+        String tasks = team + "/tasks";
+        var input = task(from);
+        input.put("participants", List.of(leaving, to));
+        long id = call(teacher, "POST", tasks, input, 200).get("id").asLong();
+        String detail = tasks + "/" + id;
+        call(owner, "POST", detail + "/status", Map.of("target","IN_PROGRESS","rowVersion",1), 200);
+        String member = team + "/members/" + leaving;
+        assertEquals(0, call(teacher, "GET", member + "/handover", null, 200).get("tasks").size());
+        call(teacher, "POST", member + "/leave", Map.of("version",1,"assignments",List.of()), 200);
+        var current = call(owner, "GET", detail, null, 200);
+        assertEquals(2, current.at("/task/assignments").size());
+        assertEquals(to, current.at("/task/assignments/1/memberId").asLong());
+        assertEquals(3, current.at("/task/rowVersion").asLong());
+        assertEquals(2, current.get("history").size());
+        assertEquals(2, call(owner, "GET", detail + "/assignments?at=2099-01-01%2000:00:00", null, 200).size());
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM task_assignment WHERE task_id=? AND member_id=? AND revision=1",
+                Integer.class, id, leaving));
+        var transfer = Map.of("taskId", id, "successorMemberId", to, "taskVersion", 3);
+        call(teacher, "POST", team + "/members/" + from + "/leave",
+                Map.of("version",2,"assignments",List.of(transfer)), 200);
+        var updated = call(next, "GET", tasks, null, 200).at("/items/0/assignments");
+        assertEquals(1, updated.size());
+        assertEquals(to, updated.at("/0/memberId").asLong());
+        assertEquals(1, count("schedule_plan_version", pid));
+    }
+
+    @Test
+    void restoreAfterReplanningIncludesTaskAndExcludesFormerParticipants() throws Exception {
+        var teacher = actor("TEACHER");
+        var owner = actor("STUDENT");
+        var participant = actor("STUDENT");
+        long pid = createProject(teacher, course(teacher));
+        String base = "/projects/" + pid + "/teams";
+        var group = call(teacher, "POST", base, Map.of("name", "排期组",
+                "usernames", List.of(owner.username, participant.username)), 200);
+        long from = group.at("/members/0/id").asLong();
+        long leaving = group.at("/members/1/id").asLong();
+        String team = base + "/" + group.get("id").asLong();
+        String tasks = team + "/tasks";
+        var input = task(from);
+        input.put("participants", List.of(leaving));
+        input.put("plannedDays", 3);
+        long id = call(teacher, "POST", tasks, input, 200).get("id").asLong();
+        String status = tasks + "/" + id + "/status";
+        call(teacher, "POST", status, Map.of("target","CANCELLED","rowVersion",1,"reason","延期"), 200);
+        call(teacher, "POST", team + "/members/" + leaving + "/leave", Map.of("version",1), 200);
+        call(teacher, "POST", tasks, task(from), 200);
+        var restore = Map.of("target","NOT_STARTED","rowVersion",2,"reason","重启");
+        // 阻止恢复任务写入新计划，确认状态、分工和历史一起撤销。
+        assertTrue(env.getRequiredProperty("spring.datasource.url").startsWith("jdbc:h2:mem:"));
+        long firstPlan = jdbc.queryForObject("SELECT MIN(id) FROM schedule_plan_version WHERE project_id=?", Long.class, pid);
+        jdbc.execute("ALTER TABLE schedule_plan_item ADD CONSTRAINT fail_restore CHECK (task_id <> " + id
+                + " OR plan_version_id = " + firstPlan + ")");
+        try {
+            call(teacher, "POST", status, restore, 503);
+            var unchanged = call(owner, "GET", tasks + "/" + id, null, 200);
+            assertEquals("CANCELLED", unchanged.at("/task/status").asString());
+            assertEquals(2, unchanged.get("history").size());
+            assertEquals(2, unchanged.at("/task/assignments").size());
+            assertEquals(2, count("schedule_plan_version", pid));
+        } finally {
+            jdbc.execute("ALTER TABLE schedule_plan_item DROP CONSTRAINT fail_restore");
+        }
+        var restored = call(teacher, "POST", status, restore, 200);
+        assertEquals(3, count("schedule_plan_version", pid));
+        assertEquals(4, count("schedule_plan_item", pid));
+        assertEquals(1, jdbc.queryForObject("""
+                SELECT COUNT(*) FROM project p JOIN schedule_plan_item i ON i.plan_version_id=p.current_plan_version_id
+                WHERE p.id=? AND i.task_id=? AND i.planned_days=3 AND i.est_hours_snapshot=2.5
+                """, Integer.class, pid, id));
+        assertEquals(4L, jdbc.queryForObject("SELECT schedule_state_version FROM project WHERE id=?", Long.class, pid));
+        assertEquals(1, restored.at("/task/assignments").size());
+        assertEquals(1, call(owner, "GET", tasks + "/" + id + "/assignments?at=2099-01-01%2000:00:00", null, 200).size());
+        call(teacher, "POST", status, restore, 409);
+        assertEquals(3, count("schedule_plan_version", pid));
     }
 
     @Test
