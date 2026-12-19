@@ -28,6 +28,13 @@ public class RiskEngine {
     public Evaluation evaluate(RuleConfig rule, List<Team> teams, List<TaskDependency.TaskNode> tasks,
                                CriticalPathResult schedule, Map<Long, LocalDateTime> latestValidLogs,
                                Map<Long, LocalDateTime> activeStartAt, LocalDateTime asOf) {
+        return evaluate(rule, teams, tasks, schedule, latestValidLogs, activeStartAt, asOf, null);
+    }
+
+    public Evaluation evaluate(RuleConfig rule, List<Team> teams, List<TaskDependency.TaskNode> tasks,
+                               CriticalPathResult schedule, Map<Long, LocalDateTime> latestValidLogs,
+                               Map<Long, LocalDateTime> activeStartAt, LocalDateTime asOf,
+                               Set<Long> allowedTeams) {
         LocalDate today = asOf.toLocalDate();
         List<Candidate> candidates = new ArrayList<>();
         List<String> hints = new ArrayList<>();
@@ -35,7 +42,7 @@ public class RiskEngine {
         Map<Long, TaskDependency.TaskNode> taskMap = new LinkedHashMap<>();
         for (var t : tasks) taskMap.put(t.id(), t);
 
-        if (schedule != null) {
+        if (allowedTeams == null && schedule != null) {
             if (schedule.analysisStatus() == CriticalPathResult.AnalysisStatus.MISSING_PLAN) {
                 hints.add("存在缺失工期的任务（" + String.join("、",
                         schedule.missingPlanTaskIds().stream().map(id -> "T" + id).toList())
@@ -47,6 +54,7 @@ public class RiskEngine {
 
         // 1. 逾期 & 2. 临期（严格排除 DONE 与 CANCELLED）
         for (var t : tasks) {
+            if (allowedTeams != null && !allowedTeams.contains(t.teamId())) continue;
             if (t.status() == TaskStatus.DONE || t.status() == TaskStatus.CANCELLED) continue;
             if (t.dueDate() == null) {
                 hints.add("任务 T" + t.id() + "（" + t.name() + "）缺少截止日期，无法判定逾期/临期");
@@ -100,6 +108,9 @@ public class RiskEngine {
                 if (target == null || target.status() == TaskStatus.DONE || target.status() == TaskStatus.CANCELLED) {
                     continue;
                 }
+                if (allowedTeams != null && !allowedTeams.contains(target.teamId())) {
+                    continue;
+                }
                 Level level = (b.reasonType() == TaskDependency.BlockingReasonType.PRE_TASK_CANCELLED
                         || b.affectedDownstreamTaskIds().size() >= 2) ? Level.HIGH : Level.MEDIUM;
                 Map<String, Object> ev = new LinkedHashMap<>();
@@ -124,6 +135,7 @@ public class RiskEngine {
         // 4. 长期无有效更新（仅活动进行中任务，排除无效核对记录与空记录）
         List<Long> missingLogTasks = new ArrayList<>();
         for (var t : tasks) {
+            if (allowedTeams != null && !allowedTeams.contains(t.teamId())) continue;
             if (t.status() != TaskStatus.IN_PROGRESS) continue;
             LocalDateTime validLogAt = latestValidLogs.get(t.id());
             boolean hasValidLog = validLogAt != null;
@@ -156,11 +168,13 @@ public class RiskEngine {
         // 5. 参与失衡（按小组维度，关联同组多个任务；样本不足时提示补全而不误报）
         Map<Long, List<TaskDependency.TaskNode>> tasksByTeam = new LinkedHashMap<>();
         for (var t : tasks) {
+            if (allowedTeams != null && !allowedTeams.contains(t.teamId())) continue;
             if (t.status() != TaskStatus.CANCELLED) {
                 tasksByTeam.computeIfAbsent(t.teamId(), k -> new ArrayList<>()).add(t);
             }
         }
         for (var team : teams) {
+            if (allowedTeams != null && !allowedTeams.contains(team.id())) continue;
             var activeMembers = team.members().stream()
                     .filter(Membership::active)
                     .sorted(Comparator.comparingLong(Membership::id))

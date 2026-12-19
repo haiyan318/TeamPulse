@@ -69,10 +69,10 @@ public class RiskService {
         LocalDateTime now = now();
         EvaluationData data;
         if (refresh && project.isEditable()) {
-            data = runDetection(projectId, rule, now);
+            data = runDetection(projectId, rule, now, allowedTeams);
         } else {
             // 只读评估提示（即使项目已关闭也不写库，仍给出数据完整度提示）
-            data = evaluateOnly(projectId, rule, now);
+            data = evaluateOnly(projectId, rule, now, allowedTeams, false);
         }
         List<String> hints = allowedTeams == null
                 ? data.eval().dataHints()
@@ -169,13 +169,16 @@ public class RiskService {
         return risks.latestRule(projectId).orElseThrow();
     }
 
-    private EvaluationData runDetection(long projectId, RuleConfig rule, LocalDateTime now) {
+    private EvaluationData runDetection(long projectId, RuleConfig rule, LocalDateTime now, Set<Long> allowedTeams) {
         projects.project(projectId, true).orElseThrow(CollaborationException::denied);
-        var data = evaluateOnly(projectId, rule, now);
+        var data = evaluateOnly(projectId, rule, now, allowedTeams, allowedTeams == null);
         var eval = data.eval();
         Set<String> activeKeys = new HashSet<>();
 
         for (var c : eval.candidates()) {
+            if (allowedTeams != null && !allowedTeams.contains(c.teamId())) {
+                continue;
+            }
             String key = c.riskType().name() + "|" + c.fingerprint();
             activeKeys.add(key);
             var existing = risks.findByKey(projectId, c.riskType(), c.fingerprint());
@@ -202,9 +205,10 @@ public class RiskService {
             }
         }
 
-        // 不再满足条件的未解决风险自动转为已解决（保留原触发证据和历史）
+        // 不再满足条件的未解决风险自动转为已解决（严格限制在当前扫描允许的小组范围内，保留原触发证据和历史）
         for (var open : risks.listByProject(projectId, null, null, null, null)) {
             if (open.status() == Status.RESOLVED) continue;
+            if (allowedTeams != null && !allowedTeams.contains(open.teamId())) continue;
             String key = open.riskType().name() + "|" + open.fingerprint();
             if (!activeKeys.contains(key)) {
                 risks.resolveEvent(open.id(), now);
@@ -213,13 +217,16 @@ public class RiskService {
         return data;
     }
 
-    private EvaluationData evaluateOnly(long projectId, RuleConfig rule, LocalDateTime now) {
+    private EvaluationData evaluateOnly(long projectId, RuleConfig rule, LocalDateTime now,
+                                        Set<Long> allowedTeams, boolean allowSnapshotWrite) {
         var teams = memberships.teams(projectId, null, 0, 200);
         var tasks = dependencies.projectTasks(projectId);
-        var schedule = schedulePlans.getOrCompute(projectId, false);
+        var schedule = (allowSnapshotWrite && allowedTeams == null)
+                ? schedulePlans.getOrCompute(projectId, false)
+                : schedulePlans.getOrAnalyzeReadOnly(projectId);
         var validLogs = risks.latestValidWorkLogByProject(projectId);
         var starts = risks.latestInProgressStartByProject(projectId);
-        var eval = engine.evaluate(rule, teams, tasks, schedule, validLogs, starts, now);
+        var eval = engine.evaluate(rule, teams, tasks, schedule, validLogs, starts, now, allowedTeams);
         return new EvaluationData(teams, tasks, schedule, validLogs, eval);
     }
 
@@ -358,10 +365,13 @@ public class RiskService {
         }
         Set<Long> myTeams = new HashSet<>();
         memberships.teams(projectId, actor.id(), 0, 200).forEach(t -> myTeams.add(t.id()));
-        if (requestedTeamId != null && !myTeams.contains(requestedTeamId)) {
-            throw denied();
+        if (requestedTeamId != null) {
+            if (!myTeams.contains(requestedTeamId)) {
+                throw denied();
+            }
+            return Set.of(requestedTeamId);
         }
-        return myTeams;
+        return Set.copyOf(myTeams);
     }
 
     private boolean canHandleTeam(AccountProfile actor, long projectId, long teamId) {

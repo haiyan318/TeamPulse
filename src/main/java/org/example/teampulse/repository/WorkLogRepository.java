@@ -9,10 +9,9 @@ import org.example.teampulse.domain.WorkLog;
 public interface WorkLogRepository {
     List<WorkLog> listByTask(long taskId);
     Optional<WorkLog> find(long taskId, long logId);
-    Optional<WorkLog> findIdentical(long taskId, long authorId, String content, BigDecimal hoursSpent,
-                                    String problems, String nextPlan);
+    Optional<WorkLog.Receipt> receipt(long taskId, long authorId, String requestKey);
     long create(long taskId, long authorId, String content, BigDecimal hoursSpent, String problems,
-                String nextPlan, LocalDateTime at);
+                String nextPlan, String requestKey, String requestHash, LocalDateTime at);
     boolean revise(long logId, long taskId, long expectedVersion, String content, BigDecimal hoursSpent,
                    String problems, String nextPlan, long editorId, LocalDateTime at);
     boolean verify(long logId, long taskId, long expectedVersion, WorkLog.VerifyStatus status,

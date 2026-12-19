@@ -411,7 +411,7 @@ class DependencyScheduleRiskTests {
         jdbc.update("UPDATE task_status_history SET changed_at=? WHERE task_id=? AND to_status='IN_PROGRESS'",
                 LocalDateTime.now(ZoneId.of("Asia/Shanghai")).minusDays(10), staleTask);
         long badLogId = call(leader1, "POST", "/projects/" + pid + "/teams/" + team1 + "/tasks/" + staleTask + "/worklogs",
-                Map.of("content", "水一条无效记录", "hoursSpent", 0.5), 200).get("id").asLong();
+                Map.of("content", "水一条无效记录", "hoursSpent", 0.5, "requestKey", "wl-bad-1"), 200).get("id").asLong();
         call(teacher, "POST", "/projects/" + pid + "/teams/" + team1 + "/tasks/" + staleTask + "/worklogs/" + badLogId + "/verify",
                 Map.of("status", "INVALID", "note", "无实质进展", "expectedVersion", 1), 200);
 
@@ -536,5 +536,64 @@ class DependencyScheduleRiskTests {
                 Map.of("targetStatus", "RESOLVED", "actionNote", "关闭后尝试处置"), 409);
         call(teacher, "PUT", "/projects/" + pid + "/risks/rules",
                 Map.of("upcomingDays", 2, "staleDays", 2, "imbalanceRatio", 0.50, "minTasksForImbalance", 2), 409);
+    }
+
+    @Test
+    void studentRiskScanCannotCreateOrResolveOtherTeamRisks() throws Exception {
+        var teacher = actor("TEACHER");
+        var studentA = actor("STUDENT");
+        var studentB = actor("STUDENT");
+
+        long cid = call(teacher, "POST", "/courses", Map.of("name", "跨组风险隔离课", "term", "2026 秋"), 200).get("id").asLong();
+        long pid = call(teacher, "POST", "/courses/" + cid + "/projects",
+                Map.of("name", "跨组风险写隔离", "goal", "验证R10学生写范围", "startDate", "2026-01-01",
+                        "endDate", "2027-12-31", "milestones", List.of(), "version", 0), 200).get("id").asLong();
+
+        var teamARes = call(teacher, "POST", "/projects/" + pid + "/teams",
+                Map.of("name", "甲组", "usernames", List.of(studentA.username)), 200);
+        long teamA = teamARes.get("id").asLong();
+        long memberA = teamARes.at("/members/0/id").asLong();
+
+        var teamBRes = call(teacher, "POST", "/projects/" + pid + "/teams",
+                Map.of("name", "乙组", "usernames", List.of(studentB.username)), 200);
+        long teamB = teamBRes.get("id").asLong();
+        long memberB = teamBRes.at("/members/0/id").asLong();
+
+        LocalDate today = LocalDate.now(ZoneId.of("Asia/Shanghai"));
+        createTask(teacher, pid, teamA, memberA, "甲组逾期任务",
+                today.minusDays(10).toString(), today.minusDays(2).toString(), 3, 4.0);
+        long taskB = createTask(teacher, pid, teamB, memberB, "乙组逾期任务",
+                today.minusDays(10).toString(), today.minusDays(2).toString(), 3, 4.0);
+
+        // 1) 甲组学生打开风险总览（refresh=true）：仅生成甲组风险，数据库不得生成乙组任何风险事件
+        var scanA = call(studentA, "GET", "/projects/" + pid + "/risks?refresh=true", null, 200);
+        assertEquals(1, scanA.get("events").size());
+        assertEquals(teamA, scanA.at("/events/0/teamId").asLong());
+        assertEquals(1, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM risk_event WHERE project_id=? AND team_id=?", Integer.class, pid, teamA));
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM risk_event WHERE project_id=? AND team_id=?", Integer.class, pid, teamB));
+
+        // 2) 乙组学生扫描后，数据库生成乙组的 OPEN 逾期风险事件
+        var scanB = call(studentB, "GET", "/projects/" + pid + "/risks?refresh=true", null, 200);
+        assertEquals(1, scanB.get("events").size());
+        assertEquals("OPEN", jdbc.queryForObject(
+                "SELECT status FROM risk_event WHERE project_id=? AND team_id=? AND risk_type='OVERDUE'",
+                String.class, pid, teamB));
+
+        // 3) 教师取消乙组逾期任务后，甲组学生点击重新扫描：乙组风险事件必须保持 OPEN，不得被甲组操作改为 RESOLVED
+        call(teacher, "POST", "/projects/" + pid + "/teams/" + teamB + "/tasks/" + taskB + "/status",
+                Map.of("target", "CANCELLED", "rowVersion", 1, "reason", "任务取消"), 200);
+        call(studentA, "GET", "/projects/" + pid + "/risks?refresh=true", null, 200);
+        assertEquals("OPEN", jdbc.queryForObject(
+                "SELECT status FROM risk_event WHERE project_id=? AND team_id=? AND risk_type='OVERDUE'",
+                String.class, pid, teamB));
+
+        // 4) 乙组学生（或教师）自己扫描后，乙组该风险事件才正常转为 RESOLVED
+        var scanBAfter = call(studentB, "GET", "/projects/" + pid + "/risks?refresh=true", null, 200);
+        assertEquals("RESOLVED", scanBAfter.at("/events/0/status").asString());
+        assertEquals("RESOLVED", jdbc.queryForObject(
+                "SELECT status FROM risk_event WHERE project_id=? AND team_id=? AND risk_type='OVERDUE'",
+                String.class, pid, teamB));
     }
 }

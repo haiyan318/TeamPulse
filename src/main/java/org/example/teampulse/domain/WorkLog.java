@@ -10,6 +10,8 @@ public record WorkLog(long id, long taskId, long authorId, String authorName, St
                       LocalDateTime createdAt, LocalDateTime updatedAt) {
     public enum VerifyStatus { PENDING, VERIFIED, INVALID }
 
+    public record Receipt(long workLogId, String hash) {}
+
     public record Revision(long id, long workLogId, long versionNo, String content, BigDecimal hoursSpent,
                            String problems, String nextPlan, long editorId, String editorName,
                            LocalDateTime editedAt) {}

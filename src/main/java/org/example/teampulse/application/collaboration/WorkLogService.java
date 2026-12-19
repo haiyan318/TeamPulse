@@ -3,9 +3,13 @@ package org.example.teampulse.application.collaboration;
 import static org.example.teampulse.application.collaboration.CollaborationException.*;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
+import java.util.HexFormat;
 import java.util.List;
 import org.example.teampulse.application.auth.AccountProfile;
 import org.example.teampulse.domain.*;
@@ -31,7 +35,8 @@ public class WorkLogService {
         this.logs = logs;
     }
 
-    public record Command(String content, BigDecimal hoursSpent, String problems, String nextPlan, Long expectedVersion) {}
+    public record Command(String content, BigDecimal hoursSpent, String problems, String nextPlan,
+                          Long expectedVersion, String requestKey) {}
     public record VerifyCommand(WorkLog.VerifyStatus status, String note, long expectedVersion) {}
     public record LogHistory(WorkLog log, List<WorkLog.Revision> revisions, List<WorkLog.Verification> verifications) {}
 
@@ -59,14 +64,20 @@ public class WorkLogService {
             throw new CollaborationException(Code.CONFLICT, "已取消任务不能新增工作记录");
         }
         var validated = validate(input);
-        var identical = logs.findIdentical(taskId, actor.id(), validated.content, validated.hours,
-                validated.problems, validated.nextPlan);
-        if (identical.isPresent()) {
-            return identical.get();
+        String key = required(input.requestKey(), 80, "提交请求号");
+        check(key.matches("[A-Za-z0-9_-]+"), "提交请求号格式错误");
+        String opaqueKey = digest(key);
+        String hash = fingerprint(validated);
+        var prior = logs.receipt(taskId, actor.id(), opaqueKey);
+        if (prior.isPresent()) {
+            if (!prior.get().hash().equals(hash)) {
+                throw new CollaborationException(Code.CONFLICT, "该请求号已用于不同工作记录内容，请刷新核对");
+            }
+            return logs.find(taskId, prior.get().workLogId()).orElseThrow();
         }
         var now = now();
         long id = logs.create(taskId, actor.id(), validated.content, validated.hours,
-                validated.problems, validated.nextPlan, now);
+                validated.problems, validated.nextPlan, opaqueKey, hash, now);
         projects.recordChange(actor.id(), "WORK_LOG_CREATED", id, "task=" + taskId + ", hours=" + validated.hours);
         return logs.find(taskId, id).orElseThrow();
     }
@@ -117,6 +128,7 @@ public class WorkLogService {
     private record Validated(String content, BigDecimal hours, String problems, String nextPlan) {}
 
     private Validated validate(Command c) {
+        check(c != null, "请填写工作记录内容");
         String content = required(c.content(), 8000, "完成内容");
         BigDecimal hours = c.hoursSpent();
         check(hours != null && hours.signum() >= 0 && hours.compareTo(BigDecimal.valueOf(1000)) < 0
@@ -134,6 +146,22 @@ public class WorkLogService {
         return isVerifier(actor, team) || team.members().stream()
                 .filter(m -> m.active() && m.accountId() == actor.id())
                 .anyMatch(m -> task.assignments().stream().anyMatch(a -> a.memberId() == m.id()));
+    }
+
+    private static String fingerprint(Validated v) {
+        return digest(v.content.length() + ":" + v.content
+                + "|" + v.hours.toPlainString()
+                + "|" + v.problems.length() + ":" + v.problems
+                + "|" + v.nextPlan.length() + ":" + v.nextPlan);
+    }
+
+    private static String digest(String value) {
+        try {
+            byte[] bytes = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(bytes);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static LocalDateTime now() {

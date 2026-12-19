@@ -32,7 +32,18 @@ const busy = ref(false)
 const error = ref('')
 const notice = ref('')
 const editingId = ref(0)
-const form = ref({ content: '', hoursSpent: 1 as number | null, problems: '', nextPlan: '', expectedVersion: 0 })
+function emptyForm() {
+  return {
+    content: '',
+    hoursSpent: 1 as number | null,
+    problems: '',
+    nextPlan: '',
+    expectedVersion: 0,
+    requestKey: crypto.randomUUID()
+  }
+}
+
+const form = ref(emptyForm())
 const historyMap = ref<Record<number, LogHistory>>({})
 const verifying = ref<{ id: number, version: number, status: VerifyStatus, note: string } | null>(null)
 
@@ -62,31 +73,37 @@ function startEdit(log?: WorkLog) {
   if (log) {
     editingId.value = log.id
     form.value = {
+      ...emptyForm(),
       content: log.content, hoursSpent: log.hoursSpent, problems: log.problems,
       nextPlan: log.nextPlan, expectedVersion: log.currentVersion
     }
   } else {
     editingId.value = 0
-    form.value = { content: '', hoursSpent: 1, problems: '', nextPlan: '', expectedVersion: 0 }
+    form.value = emptyForm()
   }
 }
 
 function submitLog() {
   void run(async () => {
-    const payload = {
-      content: form.value.content,
-      hoursSpent: form.value.hoursSpent,
-      problems: form.value.problems,
-      nextPlan: form.value.nextPlan,
-      expectedVersion: editingId.value ? form.value.expectedVersion : undefined
-    }
     if (editingId.value) {
-      await request<WorkLog>(`${base.value}/${editingId.value}`, 'PUT', payload)
+      await request<WorkLog>(`${base.value}/${editingId.value}`, 'PUT', {
+        content: form.value.content,
+        hoursSpent: form.value.hoursSpent,
+        problems: form.value.problems,
+        nextPlan: form.value.nextPlan,
+        expectedVersion: form.value.expectedVersion
+      })
       notice.value = '工作记录已修订，历史版本已保留'
     } else {
-      const saved = await request<WorkLog>(base.value, 'POST', payload)
+      const saved = await request<WorkLog>(base.value, 'POST', {
+        content: form.value.content,
+        hoursSpent: form.value.hoursSpent,
+        problems: form.value.problems,
+        nextPlan: form.value.nextPlan,
+        requestKey: form.value.requestKey
+      })
       const existed = logs.value.some(l => l.id === saved.id)
-      notice.value = existed ? '已存在相同工作记录，未重复生成' : '工作记录已保存'
+      notice.value = existed ? '已存在相同请求的工作记录，未重复生成' : '工作记录已保存'
     }
     startEdit()
     logs.value = await request<WorkLog[]>(base.value)
@@ -121,7 +138,10 @@ function submitVerify() {
 }
 
 onMounted(load)
-watch(() => props.taskId, load)
+watch(() => props.taskId, () => {
+  startEdit()
+  load()
+})
 </script>
 
 <template>

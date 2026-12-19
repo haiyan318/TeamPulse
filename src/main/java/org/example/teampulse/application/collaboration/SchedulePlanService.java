@@ -204,6 +204,18 @@ public class SchedulePlanService {
         return computeAndPersistSnapshot(projectId);
     }
 
+    public CriticalPathResult getOrAnalyzeReadOnly(long projectId) {
+        var triple = schedules.versionTriple(projectId);
+        var cached = schedules.findSnapshot(projectId, triple);
+        if (cached.isPresent() && cached.get().snapshotStatus() == CriticalPathResult.SnapshotStatus.VALID) {
+            return cached.get();
+        }
+        var tasks = dependencies.projectTasks(projectId);
+        var edges = dependencies.listByProject(projectId).stream()
+                .map(d -> new TaskDependency.Edge(d.preTaskId(), d.taskId())).toList();
+        return analyzer.analyze(projectId, triple, tasks, edges, now());
+    }
+
     public TaskDependency.BlockingInfo blockingForTask(long projectId, long taskId) {
         var tasks = dependencies.projectTasks(projectId);
         var edges = dependencies.listByProject(projectId).stream()

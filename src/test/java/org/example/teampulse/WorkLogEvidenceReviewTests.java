@@ -117,32 +117,65 @@ class WorkLogEvidenceReviewTests {
         var s = setupTask();
         String base = "/projects/" + s.projectId + "/teams/" + s.teamId + "/tasks/" + s.taskId + "/worklogs";
 
-        // 拒绝空内容、负投入、越权读写
+        // 拒绝空内容、负投入、缺失请求号、越权读写
         call(s.outsider, "GET", base, null, 403);
-        call(s.outsider, "POST", base, Map.of("content", "越权", "hoursSpent", 1.0), 403);
-        call(s.member, "POST", base, Map.of("content", "  ", "hoursSpent", 1.0), 400);
-        call(s.member, "POST", base, Map.of("content", "正常内容", "hoursSpent", -0.5), 400);
+        call(s.outsider, "POST", base, Map.of("content", "越权", "hoursSpent", 1.0, "requestKey", "wl-out"), 403);
+        call(s.member, "POST", base, Map.of("content", "  ", "hoursSpent", 1.0, "requestKey", "wl-blank"), 400);
+        call(s.member, "POST", base, Map.of("content", "正常内容", "hoursSpent", -0.5, "requestKey", "wl-neg"), 400);
+        call(s.member, "POST", base, Map.of("content", "缺请求号", "hoursSpent", 1.0), 400);
 
         // 正常创建、修订并保留旧版历史
-        var created = call(s.member, "POST", base,
-                Map.of("content", "完成接口初稿", "hoursSpent", 2.5, "problems", "待联调", "nextPlan", "补测试"), 200);
+        String reqKey1 = "wl-" + UUID.randomUUID();
+        Map<String, Object> firstCreatePayload = Map.of(
+                "content", "完成接口初稿", "hoursSpent", 2.5, "problems", "待联调", "nextPlan", "补测试",
+                "requestKey", reqKey1);
+        var created = call(s.member, "POST", base, firstCreatePayload, 200);
         long logId = created.get("id").asLong();
         assertEquals(1, created.get("currentVersion").asLong());
         assertEquals("PENDING", created.get("verifyStatus").asString());
 
-        // 重复提交相同工作记录幂等返回原记录，不生成两条记录
-        var dupLog = call(s.member, "POST", base,
-                Map.of("content", "完成接口初稿", "hoursSpent", 2.5, "problems", "待联调", "nextPlan", "补测试"), 200);
+        // 1) 连续重复提交（同 requestKey + 同内容）幂等返回原记录，不生成两条记录
+        var dupLog = call(s.member, "POST", base, firstCreatePayload, 200);
         assertEquals(logId, dupLog.get("id").asLong());
         assertEquals(1, call(s.member, "GET", base, null, 200).size());
-        // 同任务不同内容（含大小写差异）正常生成第二条记录
-        var secondLog = call(s.member, "POST", base,
-                Map.of("content", "Fix API bug", "hoursSpent", 1.0, "problems", "", "nextPlan", ""), 200);
-        assertNotEquals(logId, secondLog.get("id").asLong());
-        var caseDiffLog = call(s.member, "POST", base,
-                Map.of("content", "fix API bug", "hoursSpent", 1.0, "problems", "", "nextPlan", ""), 200);
-        assertNotEquals(secondLog.get("id").asLong(), caseDiffLog.get("id").asLong());
-        assertEquals(3, call(s.member, "GET", base, null, 200).size());
+
+        // 同 requestKey 用于不同内容返回 409 冲突
+        call(s.member, "POST", base,
+                Map.of("content", "篡改后的内容", "hoursSpent", 2.5, "problems", "待联调", "nextPlan", "补测试",
+                        "requestKey", reqKey1), 409);
+
+        // 2) 并发重复提交（同 requestKey + 同内容）仅生成 1 条记录
+        String concurrentKey = "wl-conc-" + UUID.randomUUID();
+        Map<String, Object> concurrentPayload = Map.of(
+                "content", "Fix API bug", "hoursSpent", 1.0, "problems", "", "nextPlan", "",
+                "requestKey", concurrentKey);
+        long secondLogId;
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            var left = pool.submit(() -> call(s.member, "POST", base, concurrentPayload, 200));
+            var right = pool.submit(() -> call(s.member, "POST", base, concurrentPayload, 200));
+            var l = left.get();
+            var r = right.get();
+            assertEquals(l.get("id").asLong(), r.get("id").asLong());
+            secondLogId = l.get("id").asLong();
+        }
+        assertNotEquals(logId, secondLogId);
+        assertEquals(2, call(s.member, "GET", base, null, 200).size());
+
+        // 3) 模拟连续两天填写完全相同内容（不同 requestKey），各投入 2.5 小时 -> 共 2 条记录、累计 5.0 小时
+        String day1Key = "wl-day1-" + UUID.randomUUID();
+        String day2Key = "wl-day2-" + UUID.randomUUID();
+        var day1Log = call(s.member, "POST", base,
+                Map.of("content", "日常联调与问题排查", "hoursSpent", 2.5, "problems", "无", "nextPlan", "继续跟进",
+                        "requestKey", day1Key), 200);
+        var day2Log = call(s.member, "POST", base,
+                Map.of("content", "日常联调与问题排查", "hoursSpent", 2.5, "problems", "无", "nextPlan", "继续跟进",
+                        "requestKey", day2Key), 200);
+        assertNotEquals(day1Log.get("id").asLong(), day2Log.get("id").asLong());
+        assertEquals(4, call(s.member, "GET", base, null, 200).size());
+        java.math.BigDecimal sameContentHours = jdbc.queryForObject(
+                "SELECT SUM(hours_spent) FROM work_log WHERE task_id=? AND content=?",
+                java.math.BigDecimal.class, s.taskId, "日常联调与问题排查");
+        assertEquals(0, new java.math.BigDecimal("5.0").compareTo(sameContentHours));
 
         // 非作者禁止修订
         call(s.leader, "PUT", base + "/" + logId,
@@ -164,6 +197,12 @@ class WorkLogEvidenceReviewTests {
         call(s.member, "PUT", base + "/" + logId,
                 Map.of("content", "旧版冲突", "hoursSpent", 1.0, "expectedVersion", 1), 409);
 
+        // 4) 修订原记录后重放原创建请求 -> 幂等返回原记录（当前版本 v2），不重复建档
+        var replayed = call(s.member, "POST", base, firstCreatePayload, 200);
+        assertEquals(logId, replayed.get("id").asLong());
+        assertEquals(2, replayed.get("currentVersion").asLong());
+        assertEquals(4, call(s.member, "GET", base, null, 200).size());
+
         // 教师核对 v2 为有效
         call(s.teacher, "POST", base + "/" + logId + "/verify",
                 Map.of("status", "VERIFIED", "note", "核对属实", "expectedVersion", 2), 200);
@@ -176,8 +215,8 @@ class WorkLogEvidenceReviewTests {
 
         // 关闭项目后禁止写入但允许查阅
         call(s.teacher, "POST", "/projects/" + s.projectId + "/close", Map.of("version", 1), 200);
-        call(s.member, "POST", base, Map.of("content", "关闭后", "hoursSpent", 1.0), 409);
-        assertEquals(3, call(s.member, "GET", base, null, 200).size());
+        call(s.member, "POST", base, Map.of("content", "关闭后", "hoursSpent", 1.0, "requestKey", "wl-closed"), 409);
+        assertEquals(4, call(s.member, "GET", base, null, 200).size());
     }
 
     @Test

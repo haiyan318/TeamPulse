@@ -47,25 +47,21 @@ class JdbcWorkLogRepository implements WorkLogRepository {
     }
 
     @Override
-    public Optional<WorkLog> findIdentical(long taskId, long authorId, String content, BigDecimal hoursSpent,
-                                           String problems, String nextPlan) {
-        return jdbc.query(SELECT + " WHERE w.task_id=? AND w.author_id=? AND w.hours_spent=? ORDER BY w.id DESC",
-                        LOG, taskId, authorId, hoursSpent).stream()
-                .filter(w -> w.content().equals(content)
-                        && w.hoursSpent().compareTo(hoursSpent) == 0
-                        && w.problems().equals(problems)
-                        && w.nextPlan().equals(nextPlan))
-                .findFirst();
+    public Optional<WorkLog.Receipt> receipt(long taskId, long authorId, String requestKey) {
+        return jdbc.query("""
+                SELECT id, request_hash FROM work_log WHERE task_id=? AND author_id=? AND request_key=?
+                """, (rs, i) -> new WorkLog.Receipt(rs.getLong(1), rs.getString(2)),
+                taskId, authorId, requestKey).stream().findFirst();
     }
 
     @Override
     public long create(long taskId, long authorId, String content, BigDecimal hoursSpent, String problems,
-                       String nextPlan, LocalDateTime at) {
+                       String nextPlan, String requestKey, String requestHash, LocalDateTime at) {
         long id = db.insert("""
                 INSERT INTO work_log(task_id,author_id,content,hours_spent,problems,next_plan,
-                    current_version,verify_status,created_at,updated_at)
-                VALUES (?,?,?,?,?,?,1,'PENDING',?,?)
-                """, taskId, authorId, content, hoursSpent, problems, nextPlan, at, at);
+                    current_version,verify_status,request_key,request_hash,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,1,'PENDING',?,?,?,?)
+                """, taskId, authorId, content, hoursSpent, problems, nextPlan, requestKey, requestHash, at, at);
         jdbc.update("""
                 INSERT INTO work_log_revision(work_log_id,version_no,content,hours_spent,problems,next_plan,editor_id,edited_at)
                 VALUES (?,1,?,?,?,?,?,?)
