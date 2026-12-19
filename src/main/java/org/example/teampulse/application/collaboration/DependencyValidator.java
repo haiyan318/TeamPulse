@@ -17,10 +17,10 @@ public class DependencyValidator {
                                    List<TaskDependency.Edge> addEdges, List<TaskDependency.Edge> removeEdges) {
         // 1. 权限、维护范围与同项目边界（在判重和净变更之前全量校验，越权或跨项目一律 403 且不泄露任务存在性）
         for (var e : addEdges) {
-            checkEdgeScope(isTeacher, managedTeamIds, visibleTeamIds, allowCrossTeamRef, projectTasks, e);
+            checkEdgeScope(isTeacher, managedTeamIds, visibleTeamIds, allowCrossTeamRef, true, projectTasks, e);
         }
         for (var e : removeEdges) {
-            checkEdgeScope(isTeacher, managedTeamIds, visibleTeamIds, allowCrossTeamRef, projectTasks, e);
+            checkEdgeScope(isTeacher, managedTeamIds, visibleTeamIds, allowCrossTeamRef, false, projectTasks, e);
         }
 
         // 2. 项目可编辑性
@@ -73,7 +73,8 @@ public class DependencyValidator {
     }
 
     private void checkEdgeScope(boolean isTeacher, Set<Long> managedTeamIds, Set<Long> visibleTeamIds,
-                                boolean allowCrossTeamRef, Map<Long, TaskDependency.TaskNode> projectTasks,
+                                boolean allowCrossTeamRef, boolean isAdd,
+                                Map<Long, TaskDependency.TaskNode> projectTasks,
                                 TaskDependency.Edge e) {
         if (e == null || e.taskId() <= 0 || e.preTaskId() <= 0) {
             throw CollaborationException.denied();
@@ -85,9 +86,8 @@ public class DependencyValidator {
             throw CollaborationException.denied();
         }
         if (isTeacher) {
-            // 教师按负责课程项目授权；若未开启跨组引用，也按本组约束或同项目校验：
-            // 工作包 A 规范：目标任务须属组长所在组（教师按负责课程项目授权）；前置默认限本组，开启跨组只读授权允许他组
-            if (!allowCrossTeamRef && target.teamId() != pre.teamId()) {
+            // 教师按负责课程项目授权；关闭跨组开关后禁止新增跨组依赖，但允许教师移除历史遗留跨组边
+            if (isAdd && !allowCrossTeamRef && target.teamId() != pre.teamId()) {
                 throw CollaborationException.denied();
             }
             return;

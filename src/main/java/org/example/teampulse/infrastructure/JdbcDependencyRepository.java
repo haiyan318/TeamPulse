@@ -24,9 +24,21 @@ class JdbcDependencyRepository implements DependencyRepository {
     }
 
     @Override
+    public long lockDepVersion(long projectId) {
+        Long v = jdbc.queryForObject("SELECT dep_version FROM project WHERE id=? FOR UPDATE", Long.class, projectId);
+        return v == null ? 0L : v;
+    }
+
+    @Override
     public long incrementDepVersion(long projectId) {
         jdbc.update("UPDATE project SET dep_version = dep_version + 1 WHERE id=?", projectId);
         return depVersion(projectId);
+    }
+
+    @Override
+    public boolean compareAndIncrementDepVersion(long projectId, long expectedVersion) {
+        return jdbc.update("UPDATE project SET dep_version = dep_version + 1 WHERE id=? AND dep_version=?",
+                projectId, expectedVersion) == 1;
     }
 
     @Override
@@ -34,6 +46,17 @@ class JdbcDependencyRepository implements DependencyRepository {
         return jdbc.query("""
                 SELECT id, project_id, pre_task_id, task_id, created_by, created_at
                 FROM task_dependency WHERE project_id=? ORDER BY task_id, pre_task_id
+                """, (rs, i) -> new TaskDependency(
+                rs.getLong("id"), rs.getLong("project_id"), rs.getLong("pre_task_id"),
+                rs.getLong("task_id"), rs.getLong("created_by"),
+                rs.getObject("created_at", LocalDateTime.class)), projectId);
+    }
+
+    @Override
+    public List<TaskDependency> listByProjectForUpdate(long projectId) {
+        return jdbc.query("""
+                SELECT id, project_id, pre_task_id, task_id, created_by, created_at
+                FROM task_dependency WHERE project_id=? ORDER BY task_id, pre_task_id FOR UPDATE
                 """, (rs, i) -> new TaskDependency(
                 rs.getLong("id"), rs.getLong("project_id"), rs.getLong("pre_task_id"),
                 rs.getLong("task_id"), rs.getLong("created_by"),

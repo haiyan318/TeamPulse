@@ -53,28 +53,36 @@ public class RiskService {
                            Map<String, Long> countsByType, List<RiskEvent> events,
                            List<String> dataHints, LocalDateTime evaluatedAt) {}
 
+    private record EvaluationData(List<Team> teams, List<TaskDependency.TaskNode> tasks,
+                                  CriticalPathResult schedule, Map<Long, LocalDateTime> validLogs,
+                                  RiskEngine.Evaluation eval) {}
+
     @Transactional
     public Overview scanAndList(AccountProfile actor, long projectId, Long teamId,
                                 Type type, Status status, Level level, boolean refresh) {
+        // 先加项目行锁（当 refresh=true 时）再做普通 SELECT，避免 MySQL REPEATABLE READ 下并发扫描读到旧快照
+        var project = projects.project(projectId, refresh).orElseThrow(CollaborationException::denied);
         projectService.detail(actor, projectId);
         Set<Long> allowedTeams = resolveAllowedTeams(actor, projectId, teamId);
-        var project = projects.project(projectId, false).orElseThrow(CollaborationException::denied);
         var rule = risks.latestRule(projectId).orElse(RuleConfig.defaults(projectId));
 
-        List<String> hints = List.of();
         LocalDateTime now = now();
+        EvaluationData data;
         if (refresh && project.isEditable()) {
-            hints = runDetection(projectId, rule, now);
+            data = runDetection(projectId, rule, now);
         } else {
             // 只读评估提示（即使项目已关闭也不写库，仍给出数据完整度提示）
-            var eval = evaluateOnly(projectId, rule, now);
-            hints = eval.dataHints();
+            data = evaluateOnly(projectId, rule, now);
         }
+        List<String> hints = allowedTeams == null
+                ? data.eval().dataHints()
+                : engine.evaluateHints(rule, data.teams(), data.tasks(), data.schedule(), data.validLogs(), allowedTeams);
 
         List<RiskEvent> all = risks.listByProject(projectId, teamId, type, status, level);
         List<RiskEvent> scoped = all.stream()
                 .filter(e -> allowedTeams == null || allowedTeams.contains(e.teamId()))
                 .toList();
+        scoped = sanitizeEventsForStudent(actor, projectId, scoped, data.tasks());
 
         Map<String, Long> byLevel = new LinkedHashMap<>();
         byLevel.put("HIGH", scoped.stream().filter(e -> e.status() != Status.RESOLVED && e.level() == Level.HIGH).count());
@@ -96,7 +104,20 @@ public class RiskService {
         if (allowedTeams != null && !allowedTeams.contains(event.teamId())) {
             throw denied();
         }
-        return new RiskDetail(event, risks.evidenceHistory(riskId), risks.handlingHistory(riskId));
+        var evidenceHist = risks.evidenceHistory(riskId);
+        if (actor.role() != UserAccount.Role.TEACHER
+                && event.riskType() == Type.DEP_BLOCKED
+                && !dependencies.allowCrossTeamRef(projectId)) {
+            Set<Long> visibleTaskIds = visibleTaskIds(actor, projectId, dependencies.projectTasks(projectId));
+            event = sanitizeEvent(event, visibleTaskIds);
+            evidenceHist = evidenceHist.stream()
+                    .map(s -> new EvidenceSnapshot(s.id(), s.riskEventId(), s.level(),
+                            sanitizeDepEvidence(s.evidence(), visibleTaskIds),
+                            s.affectedTaskIds().stream().filter(visibleTaskIds::contains).toList(),
+                            s.recordedAt()))
+                    .toList();
+        }
+        return new RiskDetail(event, evidenceHist, risks.handlingHistory(riskId));
     }
 
     @Transactional
@@ -148,9 +169,10 @@ public class RiskService {
         return risks.latestRule(projectId).orElseThrow();
     }
 
-    private List<String> runDetection(long projectId, RuleConfig rule, LocalDateTime now) {
+    private EvaluationData runDetection(long projectId, RuleConfig rule, LocalDateTime now) {
         projects.project(projectId, true).orElseThrow(CollaborationException::denied);
-        var eval = evaluateOnly(projectId, rule, now);
+        var data = evaluateOnly(projectId, rule, now);
+        var eval = data.eval();
         Set<String> activeKeys = new HashSet<>();
 
         for (var c : eval.candidates()) {
@@ -188,16 +210,143 @@ public class RiskService {
                 risks.resolveEvent(open.id(), now);
             }
         }
-        return eval.dataHints();
+        return data;
     }
 
-    private RiskEngine.Evaluation evaluateOnly(long projectId, RuleConfig rule, LocalDateTime now) {
+    private EvaluationData evaluateOnly(long projectId, RuleConfig rule, LocalDateTime now) {
         var teams = memberships.teams(projectId, null, 0, 200);
         var tasks = dependencies.projectTasks(projectId);
         var schedule = schedulePlans.getOrCompute(projectId, false);
         var validLogs = risks.latestValidWorkLogByProject(projectId);
         var starts = risks.latestInProgressStartByProject(projectId);
-        return engine.evaluate(rule, teams, tasks, schedule, validLogs, starts, now);
+        var eval = engine.evaluate(rule, teams, tasks, schedule, validLogs, starts, now);
+        return new EvaluationData(teams, tasks, schedule, validLogs, eval);
+    }
+
+    private List<RiskEvent> sanitizeEventsForStudent(AccountProfile actor, long projectId,
+                                                     List<RiskEvent> events, List<TaskDependency.TaskNode> tasks) {
+        if (actor.role() == UserAccount.Role.TEACHER || dependencies.allowCrossTeamRef(projectId)) {
+            return events;
+        }
+        Set<Long> visibleTaskIds = visibleTaskIds(actor, projectId, tasks);
+        return events.stream().map(e -> sanitizeEvent(e, visibleTaskIds)).toList();
+    }
+
+    private Set<Long> visibleTaskIds(AccountProfile actor, long projectId, List<TaskDependency.TaskNode> tasks) {
+        Set<Long> myTeams = new HashSet<>();
+        memberships.teams(projectId, actor.id(), 0, 200).forEach(t -> myTeams.add(t.id()));
+        Set<Long> ids = new HashSet<>();
+        for (var t : tasks) {
+            if (myTeams.contains(t.teamId())) ids.add(t.id());
+        }
+        return ids;
+    }
+
+    private RiskEvent sanitizeEvent(RiskEvent e, Set<Long> visibleTaskIds) {
+        if (e.riskType() != Type.DEP_BLOCKED) {
+            return e;
+        }
+        List<Long> affected = e.affectedTaskIds().stream().filter(visibleTaskIds::contains).toList();
+        Map<String, Object> ev = sanitizeDepEvidence(e.evidence(), visibleTaskIds);
+        return new RiskEvent(e.id(), e.projectId(), e.teamId(), e.ruleVersionId(), e.riskType(),
+                e.level(), e.fingerprint(), e.status(), e.primaryTaskId(), affected,
+                e.triggerRule(), ev, e.suggestion(), e.detectedAt(), e.updatedAt(), e.resolvedAt());
+    }
+
+    private Map<String, Object> sanitizeDepEvidence(Map<String, Object> rawEvidence, Set<Long> visibleTaskIds) {
+        if (rawEvidence == null || rawEvidence.isEmpty()) {
+            return rawEvidence;
+        }
+        List<Long> rawPre = asLongList(rawEvidence.get("blockingPreTaskIds"));
+        List<Long> rawDown = asLongList(rawEvidence.get("affectedDownstreamTaskIds"));
+        boolean allPreVisible = rawPre.stream().allMatch(visibleTaskIds::contains);
+        boolean allDownVisible = rawDown.stream().allMatch(visibleTaskIds::contains);
+        if (allPreVisible && allDownVisible) {
+            return rawEvidence;
+        }
+        Map<String, Object> ev = new LinkedHashMap<>(rawEvidence);
+        List<Long> visiblePre = rawPre.stream().filter(visibleTaskIds::contains).toList();
+        List<Long> visibleDown = rawDown.stream().filter(visibleTaskIds::contains).toList();
+        ev.put("blockingPreTaskIds", visiblePre);
+        ev.put("affectedDownstreamTaskIds", visibleDown);
+        if (rawEvidence.get("preTaskOwners") instanceof Map<?, ?> rawOwners) {
+            Map<String, Object> filteredOwners = new LinkedHashMap<>();
+            for (var entry : rawOwners.entrySet()) {
+                Long tid = tryParseLong(entry.getKey());
+                if (tid != null && visibleTaskIds.contains(tid)) {
+                    filteredOwners.put(String.valueOf(tid), entry.getValue());
+                }
+            }
+            ev.put("preTaskOwners", filteredOwners);
+        }
+        if (!allPreVisible) {
+            ev.put("reasonText", visiblePre.isEmpty()
+                    ? "存在跨组前置任务阻塞（未开启跨组查看授权，外部任务明细已隐藏）"
+                    : "前置任务 " + String.join("、", visiblePre.stream().map(id -> "T" + id).toList())
+                    + " 等尚未完成或已取消（外部任务明细已隐藏）");
+        }
+        return ev;
+    }
+
+    private static List<Long> asLongList(Object val) {
+        if (!(val instanceof Collection<?> col)) return List.of();
+        List<Long> list = new ArrayList<>();
+        for (Object item : col) {
+            Long id = tryParseLong(item);
+            if (id != null) list.add(id);
+        }
+        return list;
+    }
+
+    private static Long tryParseLong(Object val) {
+        if (val instanceof Number n) return n.longValue();
+        if (val instanceof String s) {
+            try {
+                return Long.parseLong(s);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private String canonicalJson(Object obj) {
+        return mapper.writeValueAsString(normalizeForCompare(obj));
+    }
+
+    private Object normalizeForCompare(Object obj) {
+        if (obj == null) return null;
+        if (obj instanceof Map<?, ?> map) {
+            TreeMap<String, Object> sorted = new TreeMap<>();
+            for (var entry : map.entrySet()) {
+                sorted.put(String.valueOf(entry.getKey()), normalizeForCompare(entry.getValue()));
+            }
+            return sorted;
+        }
+        if (obj instanceof Collection<?> col) {
+            List<Object> list = new ArrayList<>(col.size());
+            for (var item : col) {
+                list.add(normalizeForCompare(item));
+            }
+            return list;
+        }
+        if (obj instanceof BigDecimal bd) {
+            return canonicalDecimalToken(bd);
+        }
+        if (obj instanceof Number) {
+            return canonicalDecimalToken(new BigDecimal(obj.toString()));
+        }
+        if (obj instanceof String s) {
+            return "#STR:" + s;
+        }
+        return obj;
+    }
+
+    private static String canonicalDecimalToken(BigDecimal bd) {
+        if (bd.compareTo(BigDecimal.ZERO) == 0) {
+            return "#NUM:0";
+        }
+        return "#NUM:" + bd.stripTrailingZeros().toPlainString();
     }
 
     private Set<Long> resolveAllowedTeams(AccountProfile actor, long projectId, Long requestedTeamId) {
@@ -220,10 +369,6 @@ public class RiskService {
         return memberships.team(projectId, teamId)
                 .map(t -> t.isLeader(actor.id()))
                 .orElse(false);
-    }
-
-    private String canonicalJson(Object obj) {
-        return mapper.writeValueAsString(obj);
     }
 
     private static LocalDateTime now() {

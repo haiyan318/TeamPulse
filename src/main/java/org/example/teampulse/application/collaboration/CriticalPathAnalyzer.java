@@ -139,7 +139,13 @@ public class CriticalPathAnalyzer {
         List<Edge> activeEdges = allEdges.stream()
                 .filter(e -> activeMap.containsKey(e.preTaskId()) && activeMap.containsKey(e.taskId()))
                 .toList();
-        List<Long> topo = sorter.sort(activeMap.keySet(), activeEdges);
+        final List<Long> topo;
+        try {
+            topo = sorter.sort(activeMap.keySet(), activeEdges);
+        } catch (IllegalStateException cycleError) {
+            throw new CollaborationException(CollaborationException.Code.UNPROCESSABLE,
+                    "DEP_CYCLE_DETECTED", "检测到未消除的循环依赖，无法计算关键路径，请先检查并移除成环依赖", null);
+        }
 
         Map<Long, Integer> durations = new LinkedHashMap<>();
         List<Long> missing = new ArrayList<>();

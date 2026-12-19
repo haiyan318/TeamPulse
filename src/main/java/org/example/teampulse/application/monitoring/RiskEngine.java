@@ -161,7 +161,10 @@ public class RiskEngine {
             }
         }
         for (var team : teams) {
-            var activeMembers = team.members().stream().filter(Membership::active).toList();
+            var activeMembers = team.members().stream()
+                    .filter(Membership::active)
+                    .sorted(Comparator.comparingLong(Membership::id))
+                    .toList();
             var teamTasks = tasksByTeam.getOrDefault(team.id(), List.of());
             if (activeMembers.size() < 2 || teamTasks.size() < rule.minTasksForImbalance()) {
                 hints.add("小组「" + team.name() + "」当前有效成员或任务数不足（至少需 2 名有效成员且 "
@@ -241,5 +244,63 @@ public class RiskEngine {
         }
 
         return new Evaluation(candidates, hints);
+    }
+
+    public List<String> evaluateHints(RuleConfig rule, List<Team> teams, List<TaskDependency.TaskNode> tasks,
+                                      CriticalPathResult schedule, Map<Long, LocalDateTime> latestValidLogs,
+                                      Set<Long> allowedTeams) {
+        if (allowedTeams == null) {
+            return evaluate(rule, teams, tasks, schedule, latestValidLogs, Map.of(), LocalDateTime.now()).dataHints();
+        }
+        List<String> hints = new ArrayList<>();
+        Set<Long> allowedTaskIds = new HashSet<>();
+        List<TaskDependency.TaskNode> scopedTasks = new ArrayList<>();
+        for (var t : tasks) {
+            if (allowedTeams.contains(t.teamId())) {
+                scopedTasks.add(t);
+                allowedTaskIds.add(t.id());
+            }
+        }
+        if (scopedTasks.stream().noneMatch(t -> t.status() != TaskStatus.CANCELLED)) {
+            hints.add("当前所属小组暂无有效任务，请先创建并分配任务");
+        } else if (schedule != null && schedule.analysisStatus() == CriticalPathResult.AnalysisStatus.MISSING_PLAN) {
+            List<Long> scopedMissing = schedule.missingPlanTaskIds().stream()
+                    .filter(allowedTaskIds::contains).toList();
+            if (!scopedMissing.isEmpty()) {
+                hints.add("存在缺失工期的任务（" + String.join("、",
+                        scopedMissing.stream().map(id -> "T" + id).toList())
+                        + "），请补全计划日期或工期以完善关键路径分析");
+            }
+        }
+        List<Long> missingLogTasks = new ArrayList<>();
+        for (var t : scopedTasks) {
+            if (t.status() == TaskStatus.DONE || t.status() == TaskStatus.CANCELLED) continue;
+            if (t.dueDate() == null) {
+                hints.add("任务 T" + t.id() + "（" + t.name() + "）缺少截止日期，无法判定逾期/临期");
+            }
+            if (t.status() == TaskStatus.IN_PROGRESS && latestValidLogs.get(t.id()) == null) {
+                missingLogTasks.add(t.id());
+            }
+        }
+        if (!missingLogTasks.isEmpty()) {
+            hints.add("进行中任务 " + String.join("、", missingLogTasks.stream().map(id -> "T" + id).toList())
+                    + " 尚无有效工作记录，建议及时补充过程记录");
+        }
+        Map<Long, List<TaskDependency.TaskNode>> tasksByTeam = new LinkedHashMap<>();
+        for (var t : scopedTasks) {
+            if (t.status() != TaskStatus.CANCELLED) {
+                tasksByTeam.computeIfAbsent(t.teamId(), k -> new ArrayList<>()).add(t);
+            }
+        }
+        for (var team : teams) {
+            if (!allowedTeams.contains(team.id())) continue;
+            long activeCount = team.members().stream().filter(Membership::active).count();
+            int teamTaskCount = tasksByTeam.getOrDefault(team.id(), List.of()).size();
+            if (activeCount < 2 || teamTaskCount < rule.minTasksForImbalance()) {
+                hints.add("小组「" + team.name() + "」当前有效成员或任务数不足（至少需 2 名有效成员且 "
+                        + rule.minTasksForImbalance() + " 项非取消任务），暂不判定参与失衡");
+            }
+        }
+        return hints;
     }
 }

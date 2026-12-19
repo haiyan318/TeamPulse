@@ -97,9 +97,12 @@ public class ReviewService {
         if (active.id() != input.evidenceId()) {
             throw new CollaborationException(Code.CONFLICT, "待审成果版本已变更，请重新读取最新成果后再审核");
         }
-        // 严禁未授权自审：提交人不可审核自己提交的成果
-        if (active.submitterId() == actor.id()) {
-            throw new CollaborationException(Code.FORBIDDEN, "禁止未授权自审，请由负责教师或其他授权审核人处理");
+        // 严禁未授权自审：成果上传人或提交人不可自行审核该成果
+        boolean isSubmitter = reviews.latestSubmitterId(active.id())
+                .map(submitterId -> submitterId == actor.id())
+                .orElse(false);
+        if (active.submitterId() == actor.id() || isSubmitter) {
+            throw new CollaborationException(Code.FORBIDDEN, "禁止未授权自审，成果上传人或提交人不可自行审核该成果");
         }
         var now = now();
         if (input.approved()) {

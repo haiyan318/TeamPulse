@@ -27,7 +27,7 @@ npm.cmd --prefix frontend run build
 
 ## 本地运行
 
-1. 在独立 MySQL 8.4 开发实例准备名为 `teampulse` 的空库和专用账号。初始化需要 CREATE、REFERENCES、INDEX 和 ALTER 及查询、新增和更新权限。空库按下一步自动建表。已有开发库先备份。早期版本按需补齐 002、003，再按 [R04 升级说明](docs/第04轮任务与分工交接.md) 执行 003b 和两份 004 脚本，达到 R04 后执行 [005_status_handover.sql](src/main/resources/db/005_status_handover.sql)，达到 R05 后依次执行 006～010 脚本（详见 [R06～R10 交接说明](docs/第06至10轮工作记录审核依赖计划与风险交接.md)）。若已有同名业务库，改用独立实例。
+1. 在独立 MySQL 8.4 开发实例准备名为 `teampulse` 的空库和专用账号。初始化需要 `CREATE`、`REFERENCES`、`INDEX`、`ALTER` 及查询、新增、更新和删除（`SELECT, INSERT, UPDATE, DELETE`，R08 依赖移除与 R10 风险关联任务同步均需 `DELETE` 权限）权限。空库按下一步自动建表。已有开发库先备份；若开发账号此前未授予 `DELETE` 权限，请用管理员执行 `GRANT DELETE ON teampulse.* TO 'teampulse'@'127.0.0.1';`。早期版本按需补齐 002、003，再按 [R04 升级说明](docs/第04轮任务与分工交接.md) 执行 003b 和两份 004 脚本，达到 R04 后执行 [005_status_handover.sql](src/main/resources/db/005_status_handover.sql)，达到 R05 后依次执行 006～010 脚本（详见 [R06～R10 交接说明](docs/第06至10轮工作记录审核依赖计划与风险交接.md)）。若已有同名业务库，改用独立实例。
 2. 在根目录的 PowerShell 中设置连接参数。下面示例通过提示录入开发库密码，首次运行启用自动建表。
 
 ```powershell

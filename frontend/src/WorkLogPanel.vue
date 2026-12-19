@@ -84,8 +84,9 @@ function submitLog() {
       await request<WorkLog>(`${base.value}/${editingId.value}`, 'PUT', payload)
       notice.value = '工作记录已修订，历史版本已保留'
     } else {
-      await request<WorkLog>(base.value, 'POST', payload)
-      notice.value = '工作记录已保存'
+      const saved = await request<WorkLog>(base.value, 'POST', payload)
+      const existed = logs.value.some(l => l.id === saved.id)
+      notice.value = existed ? '已存在相同工作记录，未重复生成' : '工作记录已保存'
     }
     startEdit()
     logs.value = await request<WorkLog[]>(base.value)

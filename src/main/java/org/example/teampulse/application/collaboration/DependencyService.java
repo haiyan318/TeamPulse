@@ -79,9 +79,11 @@ public class DependencyService {
         var edges = dependencies.listByProject(projectId).stream()
                 .filter(d -> isTeacher || (visibleTaskIds.contains(d.taskId()) && visibleTaskIds.contains(d.preTaskId())))
                 .toList();
-        var blocking = schedulePlanService.blockingForProject(projectId).stream()
-                .filter(b -> isTeacher || visibleTaskIds.contains(b.taskId()))
-                .toList();
+        var blocking = (isTeacher || allowCross
+                ? schedulePlanService.blockingForProject(projectId).stream()
+                        .filter(b -> isTeacher || visibleTaskIds.contains(b.taskId()))
+                        .toList()
+                : schedulePlanService.blockingForScopedProject(projectId, visibleTaskIds));
         return new ProjectDependenciesView(projectId, dependencies.depVersion(projectId),
                 allowCross, edges, visibleTasks, blocking);
     }
@@ -149,6 +151,9 @@ public class DependencyService {
 
     private CommitResult commitBatch(AccountProfile actor, long projectId, long expectedDepVersion,
                                      List<Edge> addEdges, List<Edge> removeEdges) {
+        // 0. 必须先在事务内对 project 行加排他锁，再执行任何普通 SELECT（防止 MySQL REPEATABLE READ 读到锁前旧快照）
+        var project = projects.project(projectId, true).orElseThrow(CollaborationException::denied);
+
         // 1. 登录与项目可见性校验
         projectService.detail(actor, projectId);
         boolean isTeacher = actor.role() == UserAccount.Role.TEACHER;
@@ -163,7 +168,6 @@ public class DependencyService {
         }
 
         // 2. 原始请求全量校验（先校验权限、同项目、可编辑、同边增删冲突、自依赖及新增边已取消端点）
-        var project = projects.project(projectId, true).orElseThrow(CollaborationException::denied);
         boolean allowCross = dependencies.allowCrossTeamRef(projectId);
         Map<Long, TaskDependency.TaskNode> taskMap = new LinkedHashMap<>();
         for (var t : dependencies.projectTasks(projectId)) {
@@ -172,17 +176,17 @@ public class DependencyService {
         validator.validateRawRequest(isTeacher, managedTeams, visibleTeams, allowCross,
                 project.isEditable(), taskMap, addEdges, removeEdges);
 
-        // 3. 项目行锁内核对 dep_version
-        long currentDepVersion = dependencies.depVersion(projectId);
+        // 3. 项目行锁内核对 dep_version（使用当前读 FOR UPDATE）
+        long currentDepVersion = dependencies.lockDepVersion(projectId);
         if (currentDepVersion != expectedDepVersion) {
             throw new CollaborationException(Code.CONFLICT, "DEP_VERSION_CONFLICT",
                     "依赖版本已变更，请刷新后重试（当前版本：" + currentDepVersion + "）",
                     Map.of("currentDepVersion", currentDepVersion));
         }
 
-        // 4. 归类净新增、净删除、同向重复与不存在删除项
+        // 4. 归类净新增、净删除、同向重复与不存在删除项（使用当前读 FOR UPDATE 读取既有依赖边）
         Set<Edge> existing = new LinkedHashSet<>();
-        for (var d : dependencies.listByProject(projectId)) {
+        for (var d : dependencies.listByProjectForUpdate(projectId)) {
             existing.add(new Edge(d.preTaskId(), d.taskId()));
         }
         List<Edge> netAdd = new ArrayList<>();
@@ -241,7 +245,13 @@ public class DependencyService {
         for (var e : netAdd) {
             dependencies.insertEdge(projectId, e.preTaskId(), e.taskId(), actor.id(), now);
         }
-        long nextVersion = dependencies.incrementDepVersion(projectId);
+        if (!dependencies.compareAndIncrementDepVersion(projectId, currentDepVersion)) {
+            long latestVersion = dependencies.lockDepVersion(projectId);
+            throw new CollaborationException(Code.CONFLICT, "DEP_VERSION_CONFLICT",
+                    "依赖版本已变更，请刷新后重试（当前版本：" + latestVersion + "）",
+                    Map.of("currentDepVersion", latestVersion));
+        }
+        long nextVersion = currentDepVersion + 1;
         schedules.expireSnapshots(projectId);
         projects.recordChange(actor.id(), "DEPENDENCY_UPDATED", projectId,
                 "depVersion=" + nextVersion + ", added=" + netAdd.size() + ", removed=" + netRemove.size());

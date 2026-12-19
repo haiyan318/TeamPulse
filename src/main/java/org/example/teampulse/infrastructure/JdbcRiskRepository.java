@@ -98,7 +98,11 @@ class JdbcRiskRepository implements RiskRepository {
                 VALUES (?,?,?,?,?,?,'OPEN',?,?,?,?,?,?,?)
                 """, projectId, teamId, ruleVersionId, type.name(), level.name(), fingerprint,
                 primaryTaskId, tasksJson, triggerRule, evJson, suggestion, at, at);
-        syncTasks(id, affectedTaskIds);
+        for (Long tid : new LinkedHashSet<>(affectedTaskIds)) {
+            if (tid != null && tid > 0) {
+                jdbc.update("INSERT INTO risk_event_task(risk_event_id, task_id) VALUES (?,?)", id, tid);
+            }
+        }
         jdbc.update("""
                 INSERT INTO risk_event_history(risk_event_id,level,evidence_json,affected_tasks_json,recorded_at)
                 VALUES (?,?,?,?,?)
@@ -214,10 +218,19 @@ class JdbcRiskRepository implements RiskRepository {
     }
 
     private void syncTasks(long riskId, List<Long> taskIds) {
-        jdbc.update("DELETE FROM risk_event_task WHERE risk_event_id=?", riskId);
-        Set<Long> unique = new LinkedHashSet<>(taskIds);
-        for (Long tid : unique) {
-            if (tid != null && tid > 0) {
+        Set<Long> desired = new LinkedHashSet<>();
+        for (Long tid : taskIds) {
+            if (tid != null && tid > 0) desired.add(tid);
+        }
+        Set<Long> current = new LinkedHashSet<>(jdbc.queryForList(
+                "SELECT task_id FROM risk_event_task WHERE risk_event_id=?", Long.class, riskId));
+        for (Long tid : current) {
+            if (!desired.contains(tid)) {
+                jdbc.update("DELETE FROM risk_event_task WHERE risk_event_id=? AND task_id=?", riskId, tid);
+            }
+        }
+        for (Long tid : desired) {
+            if (!current.contains(tid)) {
                 jdbc.update("INSERT INTO risk_event_task(risk_event_id, task_id) VALUES (?,?)", riskId, tid);
             }
         }

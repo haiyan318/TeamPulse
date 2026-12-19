@@ -59,6 +59,11 @@ public class WorkLogService {
             throw new CollaborationException(Code.CONFLICT, "已取消任务不能新增工作记录");
         }
         var validated = validate(input);
+        var identical = logs.findIdentical(taskId, actor.id(), validated.content, validated.hours,
+                validated.problems, validated.nextPlan);
+        if (identical.isPresent()) {
+            return identical.get();
+        }
         var now = now();
         long id = logs.create(taskId, actor.id(), validated.content, validated.hours,
                 validated.problems, validated.nextPlan, now);

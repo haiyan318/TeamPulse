@@ -130,6 +130,20 @@ class WorkLogEvidenceReviewTests {
         assertEquals(1, created.get("currentVersion").asLong());
         assertEquals("PENDING", created.get("verifyStatus").asString());
 
+        // 重复提交相同工作记录幂等返回原记录，不生成两条记录
+        var dupLog = call(s.member, "POST", base,
+                Map.of("content", "完成接口初稿", "hoursSpent", 2.5, "problems", "待联调", "nextPlan", "补测试"), 200);
+        assertEquals(logId, dupLog.get("id").asLong());
+        assertEquals(1, call(s.member, "GET", base, null, 200).size());
+        // 同任务不同内容（含大小写差异）正常生成第二条记录
+        var secondLog = call(s.member, "POST", base,
+                Map.of("content", "Fix API bug", "hoursSpent", 1.0, "problems", "", "nextPlan", ""), 200);
+        assertNotEquals(logId, secondLog.get("id").asLong());
+        var caseDiffLog = call(s.member, "POST", base,
+                Map.of("content", "fix API bug", "hoursSpent", 1.0, "problems", "", "nextPlan", ""), 200);
+        assertNotEquals(secondLog.get("id").asLong(), caseDiffLog.get("id").asLong());
+        assertEquals(3, call(s.member, "GET", base, null, 200).size());
+
         // 非作者禁止修订
         call(s.leader, "PUT", base + "/" + logId,
                 Map.of("content", "替改", "hoursSpent", 3.0, "expectedVersion", 1), 403);
@@ -163,7 +177,7 @@ class WorkLogEvidenceReviewTests {
         // 关闭项目后禁止写入但允许查阅
         call(s.teacher, "POST", "/projects/" + s.projectId + "/close", Map.of("version", 1), 200);
         call(s.member, "POST", base, Map.of("content", "关闭后", "hoursSpent", 1.0), 409);
-        assertEquals(1, call(s.member, "GET", base, null, 200).size());
+        assertEquals(3, call(s.member, "GET", base, null, 200).size());
     }
 
     @Test
@@ -239,7 +253,7 @@ class WorkLogEvidenceReviewTests {
         assertEquals("REVIEWING", submitted.at("/detail/task/status").asString());
         assertEquals(3, submitted.at("/detail/task/rowVersion").asLong());
 
-        // 禁止未授权自审
+        // 禁止未授权自审（包括提交人==上传人，以及组长代成员提交后的自审）
         call(s.leader, "POST", revBase + "/decision",
                 Map.of("evidenceId", v1Id, "taskRowVersion", 3, "approved", true, "comment", "自审", "qualityScore", 5), 403);
 
@@ -298,5 +312,23 @@ class WorkLogEvidenceReviewTests {
                 Map.of("evidenceId", v2Id, "taskRowVersion", 7, "approved", true, "comment", "复核通过", "qualityScore", 4), 200);
         assertEquals("DONE", finalDone.at("/detail/task/status").asString());
         assertEquals(6, finalDone.get("reviews").size());
+
+        // 成员上传成果 v3，由组长提交审核后，组长不得自行审核通过或退回（403），需由教师审核
+        call(s.teacher, "POST", revBase + "/reopen",
+                Map.of("taskRowVersion", 8, "reason", "退回重提测试"), 200);
+        call(s.teacher, "POST", revBase + "/decision",
+                Map.of("evidenceId", v2Id, "taskRowVersion", 9, "approved", false, "comment", "请重传v3"), 200);
+        long v3Id = call(s.member, "POST", evBase + "/link",
+                Map.of("title", "代码仓库 v3", "summary", "成员上传", "linkUrl", "https://example.com/pr/3",
+                        "requestKey", "ev-v3"), 200).get("id").asLong();
+        call(s.leader, "POST", revBase + "/submit",
+                Map.of("evidenceId", v3Id, "taskRowVersion", 10, "note", "组长代为提交"), 200);
+        call(s.leader, "POST", revBase + "/decision",
+                Map.of("evidenceId", v3Id, "taskRowVersion", 11, "approved", true, "comment", "自审通过"), 403);
+        call(s.leader, "POST", revBase + "/decision",
+                Map.of("evidenceId", v3Id, "taskRowVersion", 11, "approved", false, "comment", "自审退回"), 403);
+        var teacherApproved = call(s.teacher, "POST", revBase + "/decision",
+                Map.of("evidenceId", v3Id, "taskRowVersion", 11, "approved", true, "comment", "教师审核通过", "qualityScore", 5), 200);
+        assertEquals("DONE", teacherApproved.at("/detail/task/status").asString());
     }
 }

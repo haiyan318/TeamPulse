@@ -47,6 +47,18 @@ class JdbcWorkLogRepository implements WorkLogRepository {
     }
 
     @Override
+    public Optional<WorkLog> findIdentical(long taskId, long authorId, String content, BigDecimal hoursSpent,
+                                           String problems, String nextPlan) {
+        return jdbc.query(SELECT + " WHERE w.task_id=? AND w.author_id=? AND w.hours_spent=? ORDER BY w.id DESC",
+                        LOG, taskId, authorId, hoursSpent).stream()
+                .filter(w -> w.content().equals(content)
+                        && w.hoursSpent().compareTo(hoursSpent) == 0
+                        && w.problems().equals(problems)
+                        && w.nextPlan().equals(nextPlan))
+                .findFirst();
+    }
+
+    @Override
     public long create(long taskId, long authorId, String content, BigDecimal hoursSpent, String problems,
                        String nextPlan, LocalDateTime at) {
         long id = db.insert("""

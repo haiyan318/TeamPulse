@@ -6,8 +6,11 @@ import org.example.teampulse.domain.TaskDependency;
 
 public interface DependencyRepository {
     long depVersion(long projectId);
+    long lockDepVersion(long projectId);
     long incrementDepVersion(long projectId);
+    boolean compareAndIncrementDepVersion(long projectId, long expectedVersion);
     List<TaskDependency> listByProject(long projectId);
+    List<TaskDependency> listByProjectForUpdate(long projectId);
     void insertEdge(long projectId, long preTaskId, long taskId, long createdBy, LocalDateTime at);
     int deleteEdge(long projectId, long preTaskId, long taskId);
     boolean allowCrossTeamRef(long projectId);

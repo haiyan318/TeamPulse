@@ -211,6 +211,17 @@ class DependencyScheduleRiskTests {
         call(teacher, "PUT", depUrl + "/policy", Map.of("allowCrossTeamRef", true), 200);
         var cross = call(teacher, "POST", depUrl, Map.of("preTaskId", g2Task, "taskId", a, "expectedDepVersion", 4), 200);
         assertEquals(5, cross.get("depVersion").asLong());
+
+        // 若库中存在异常残留循环依赖边，关键路径查询应返回 422 DEP_CYCLE_DETECTED 而非 500
+        jdbc.update("INSERT INTO task_dependency(project_id, pre_task_id, task_id, created_by, created_at) VALUES (?,?,?,?,?)",
+                pid, a, g2Task, teacher.id, LocalDateTime.now(ZoneId.of("Asia/Shanghai")));
+        try {
+            var cycleCp = rawCall(teacher, "GET", "/projects/" + pid + "/schedule/critical-path?forceRefresh=true", null, 422);
+            assertEquals("DEP_CYCLE_DETECTED", cycleCp.get("code").asString());
+        } finally {
+            jdbc.update("DELETE FROM task_dependency WHERE project_id=? AND pre_task_id=? AND task_id=?",
+                    pid, a, g2Task);
+        }
     }
 
     @Test
@@ -412,6 +423,7 @@ class DependencyScheduleRiskTests {
         var scan1 = call(teacher, "GET", "/projects/" + pid + "/risks?refresh=true", null, 200);
         Set<String> types = new HashSet<>();
         long overdueRiskId = 0;
+        long imbalanceRiskId = 0;
         for (var ev : scan1.get("events")) {
             types.add(ev.get("riskType").asString());
             if ("OVERDUE".equals(ev.get("riskType").asString())) {
@@ -421,20 +433,78 @@ class DependencyScheduleRiskTests {
             }
             if ("IMBALANCE".equals(ev.get("riskType").asString())) {
                 assertEquals(3, ev.get("affectedTaskIds").size());
+                imbalanceRiskId = ev.get("id").asLong();
             }
         }
         assertEquals(Set.of("OVERDUE", "UPCOMING", "DEP_BLOCKED", "STALE_UPDATE", "IMBALANCE"), types);
 
-        // 跨组隔离：二组学生不能查询一组风险或查看一组风险详情
+        // 跨组隔离（关闭跨组授权时）：二组学生不能查询一组风险/详情，且计划版本、关键路径、快照与风险 dataHints 均不得泄露一组任务或名称
         call(student2, "GET", "/projects/" + pid + "/risks?teamId=" + team1, null, 403);
         call(student2, "GET", "/projects/" + pid + "/risks/" + overdueRiskId, null, 403);
-        assertEquals(0, call(student2, "GET", "/projects/" + pid + "/risks?refresh=false", null, 200).get("events").size());
+        var student2Risks = call(student2, "GET", "/projects/" + pid + "/risks?refresh=true", null, 200);
+        assertEquals(0, student2Risks.get("events").size());
+        String s2Hints = student2Risks.get("dataHints").toString();
+        assertFalse(s2Hints.contains("T" + staleTask), "Must not leak team1 task in dataHints: " + s2Hints);
+        assertFalse(s2Hints.contains("一组"), "Must not leak team1 name in dataHints: " + s2Hints);
+        assertTrue(s2Hints.contains("二组") || s2Hints.contains("暂无有效任务"), "Should only show team2 hints: " + s2Hints);
 
-        // 同证据去重：再次扫描不新增重复事件、不重复追加 evidenceHistory
+        var student2Cp = call(student2, "GET", "/projects/" + pid + "/schedule/critical-path", null, 200);
+        assertEquals(0, student2Cp.get("topoOrder").size());
+        assertEquals(0, student2Cp.get("blockingItems").size());
+        assertEquals(0, call(student2, "GET", "/projects/" + pid + "/schedule/plans", null, 200).size());
+        var teacherCp = call(teacher, "GET", "/projects/" + pid + "/schedule/critical-path", null, 200);
+        long teacherSnapId = teacherCp.get("snapshotId").asLong();
+        var student2Snap = call(student2, "GET", "/projects/" + pid + "/schedule/snapshots/" + teacherSnapId, null, 200);
+        assertEquals(0, student2Snap.get("topoOrder").size());
+        assertEquals(0, student2Snap.get("blockingItems").size());
+        assertTrue(student2Snap.get("criticalPaths").isEmpty());
+
+        // 同证据去重：连续扫描三次，OVERDUE 与 IMBALANCE（含小数对比）均不新增重复事件、evidenceHistory 保持 1 条
         var scan2 = call(teacher, "GET", "/projects/" + pid + "/risks?refresh=true", null, 200);
+        var scan3 = call(teacher, "GET", "/projects/" + pid + "/risks?refresh=true", null, 200);
         assertEquals(scan1.get("events").size(), scan2.get("events").size());
+        assertEquals(scan1.get("events").size(), scan3.get("events").size());
         var detail1 = call(leader1, "GET", "/projects/" + pid + "/risks/" + overdueRiskId, null, 200);
         assertEquals(1, detail1.get("evidenceHistory").size());
+        var imbalanceDetail = call(leader1, "GET", "/projects/" + pid + "/risks/" + imbalanceRiskId, null, 200);
+        assertEquals(1, imbalanceDetail.get("evidenceHistory").size());
+
+        // 若曾开启跨组依赖（team1 overdueTask -> team2 t2Task）后又关闭跨组授权，student2 的 DEP_BLOCKED 不泄露一组前置任务与用户名
+        long t2m = t2.at("/members/0/id").asLong();
+        long t2Task = createTask(teacher, pid, team2, t2m, "二组独立任务",
+                today.plusDays(1).toString(), today.plusDays(10).toString(), 2, 2.0);
+        call(teacher, "PUT", "/projects/" + pid + "/dependencies/policy", Map.of("allowCrossTeamRef", true), 200);
+        call(teacher, "POST", "/projects/" + pid + "/dependencies",
+                Map.of("preTaskId", overdueTask, "taskId", t2Task, "expectedDepVersion", 1), 200);
+        // 开启跨组授权时，student2 在关键路径可看到项目阻塞列表（含二组 t2Task 被一组 overdueTask 阻塞）
+        var student2CpCross = call(student2, "GET", "/projects/" + pid + "/schedule/critical-path", null, 200);
+        assertEquals(2, student2CpCross.get("blockingItems").size());
+        assertTrue(student2CpCross.get("blockingItems").toString().contains(String.valueOf(t2Task)));
+        // 关闭跨组授权后，student2 在关键路径及 DEP_BLOCKED 风险证据中不得看到一组 taskId 或负责人名
+        call(teacher, "PUT", "/projects/" + pid + "/dependencies/policy", Map.of("allowCrossTeamRef", false), 200);
+        var student2CpClosed = call(student2, "GET", "/projects/" + pid + "/schedule/critical-path", null, 200);
+        assertEquals(1, student2CpClosed.get("topoOrder").size());
+        assertEquals(t2Task, student2CpClosed.at("/topoOrder/0").asLong());
+        assertFalse(student2CpClosed.get("nodeMetrics").has(String.valueOf(overdueTask)));
+        assertTrue(student2CpClosed.get("blockingItems").isEmpty());
+        var student2ScanAfterClose = call(student2, "GET", "/projects/" + pid + "/risks?refresh=true", null, 200);
+        boolean checkedDepBlocked = false;
+        long crossBlockedRiskId = 0;
+        for (var ev : student2ScanAfterClose.get("events")) {
+            if ("DEP_BLOCKED".equals(ev.get("riskType").asString())) {
+                checkedDepBlocked = true;
+                crossBlockedRiskId = ev.get("id").asLong();
+                assertFalse(ev.at("/evidence/blockingPreTaskIds").toString().contains(String.valueOf(overdueTask)),
+                        "Must redact team1 preTaskId: " + ev.get("evidence"));
+                assertFalse(ev.at("/evidence/preTaskOwners").toString().contains(leader1.username),
+                        "Must redact team1 ownerName: " + ev.get("evidence"));
+            }
+        }
+        assertTrue(checkedDepBlocked, "Team2 task blocked by external pre-task should still alert DEP_BLOCKED safely");
+        var crossBlockedDetail = call(student2, "GET", "/projects/" + pid + "/risks/" + crossBlockedRiskId, null, 200);
+        assertFalse(crossBlockedDetail.toString().contains(leader1.username), "Detail & history must redact team1 ownerName");
+        call(teacher, "DELETE", "/projects/" + pid + "/dependencies",
+                Map.of("preTaskId", overdueTask, "taskId", t2Task, "expectedDepVersion", 2), 200);
 
         // 证据变化保留历史：修改逾期任务截止日期使逾期天数改变，重新扫描 -> evidenceHistory 增至 2 条
         call(teacher, "POST", "/projects/" + pid + "/schedule/plans",

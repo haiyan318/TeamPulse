@@ -2,6 +2,7 @@ package org.example.teampulse.infrastructure;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 import org.example.teampulse.domain.ReviewRecord;
 import org.example.teampulse.repository.ReviewRepository;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -29,6 +30,15 @@ class JdbcReviewRepository implements ReviewRepository {
                 rs.getLong("reviewer_id"), rs.getString("reviewer_name"),
                 rs.getString("comment"), rs.getObject("quality_score", Integer.class),
                 rs.getLong("task_row_version"), rs.getObject("created_at", LocalDateTime.class)), taskId);
+    }
+
+    @Override
+    public Optional<Long> latestSubmitterId(long evidenceId) {
+        return jdbc.query("""
+                SELECT reviewer_id FROM review_record
+                WHERE evidence_id=? AND action='SUBMIT'
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                """, (rs, i) -> rs.getLong(1), evidenceId).stream().findFirst();
     }
 
     @Override

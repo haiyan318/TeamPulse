@@ -10,7 +10,7 @@ type Evidence = {
 }
 type ReviewRecord = {
   id: number, evidenceId: number, evidenceVersion: number, action: 'SUBMIT' | 'APPROVE' | 'REJECT' | 'REOPEN',
-  reviewerName: string, comment: string, qualityScore: number | null, taskRowVersion: number, createdAt: string
+  reviewerId: number, reviewerName: string, comment: string, qualityScore: number | null, taskRowVersion: number, createdAt: string
 }
 
 const props = defineProps<{
@@ -49,6 +49,16 @@ const reopenReason = ref('')
 
 const activeSubmitted = computed(() => evidences.value.find(e => e.status === 'SUBMITTED'))
 const draftList = computed(() => evidences.value.filter(e => e.status === 'DRAFT'))
+const activeSubmitterId = computed(() => {
+  const target = activeSubmitted.value
+  if (!target) return null
+  return reviews.value.find(r => r.evidenceId === target.id && r.action === 'SUBMIT')?.reviewerId ?? null
+})
+const isSelfReviewBlocked = computed(() => {
+  const target = activeSubmitted.value
+  if (!target) return false
+  return target.submitterId === props.accountId || activeSubmitterId.value === props.accountId
+})
 
 async function run(action: () => Promise<void>) {
   if (busy.value) return
@@ -178,7 +188,7 @@ watch(() => [props.taskId, props.taskRowVersion], load)
 
     <div v-if="canReview && !closed && taskStatus === 'REVIEWING' && activeSubmitted" class="card-form review-box">
       <h4>审核待审成果 · v{{ activeSubmitted.versionNo }}（{{ activeSubmitted.title }}）</h4>
-      <p v-if="activeSubmitted.submitterId === accountId" class="blocked">提交人本人不可自审，请由负责教师或其他授权审核人审核。</p>
+      <p v-if="isSelfReviewBlocked" class="blocked">成果上传人或提交人本人不可自审，请由负责教师或其他授权审核人审核。</p>
       <template v-else>
         <label>成果质量评分（通过时填写，1～5 分）
           <select v-model.number="qualityScore">
