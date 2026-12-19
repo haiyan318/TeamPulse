@@ -47,18 +47,24 @@ public class TaskHandoverService implements TaskHandover {
         var team = get(projectId, teamId, memberId);
         if (team.version() != command.version()) throw conflict();
         var expected = new HashSet<>(tasks.openTaskIds(teamId, memberId));
+        var remaining = team.activeMemberIds();
+        remaining.remove(memberId);
         var transfers = command.assignments() == null ? List.<Transfer>of() : command.assignments();
         for (var transfer : transfers) {
             check(transfer != null && expected.remove(transfer.taskId()), "交接清单含重复或非本人在办任务，请重新查询");
             long to = transfer.successorMemberId();
-            check(to != memberId && team.members().stream().anyMatch(m -> m.id() == to && m.active()),
-                    "承接人须为本组其他有效成员");
+            check(remaining.contains(to), "承接人须为本组其他有效成员");
         }
         check(expected.isEmpty(), "尚有在办任务未指定承接人，请重新读取交接清单");
         for (var transfer : transfers) {
             var task = tasks.find(teamId, transfer.taskId()).orElseThrow(CollaborationException::conflict);
             if (task.rowVersion() != transfer.taskVersion()) throw conflict();
-            tasks.handover(task, memberId, transfer.successorMemberId(), actor.id());
+            tasks.reviseAssignments(task, task.retainedAssignments(transfer.successorMemberId(), remaining), actor.id());
+        }
+        // 仅参与的任务无需教师指定承接人，同一事务追加分工版本，保留离组前的分工。
+        for (long id : tasks.participatingTaskIds(teamId, memberId)) {
+            var task = tasks.find(teamId, id).orElseThrow(CollaborationException::conflict);
+            tasks.reviseAssignments(task, task.retainedAssignments(task.ownerId(), remaining), actor.id());
         }
         Long leader = Objects.equals(team.leaderId(), memberId) ? null : team.leaderId();
         if (!groups.change(teamId, command.version(), leader) || !groups.deactivate(teamId, memberId)) throw conflict();

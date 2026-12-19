@@ -100,20 +100,25 @@ public class TaskStatusService {
         if (needsDependencies(target) && history.blocked(taskId)) {
             throw new CollaborationException(Code.CONFLICT, "前置任务尚未完成，请先处理依赖关系");
         }
-        long owner = task.assignments().stream().filter(Task.Assignment::main).findFirst().orElseThrow().memberId();
-        boolean replace = target == NOT_STARTED && team.members().stream().noneMatch(m -> m.id() == owner && m.active());
+        long owner = task.ownerId();
+        var active = team.activeMemberIds();
+        boolean replace = target == NOT_STARTED && !active.contains(owner);
         Long successor = input.successorMemberId();
         if (replace) {
-            check(successor != null && team.members().stream().anyMatch(m -> m.id() == successor && m.active()),
+            check(successor != null && active.contains(successor),
                     "原负责人已离组或停用，请指定本组有效成员承接");
         } else {
             check(successor == null, "仅在恢复任务且原负责人失效时可指定承接人");
         }
         if (!history.transition(task, target, actor.id(), reason, null)) throw conflict();
-        if (replace) {
-            // 恢复与改派各留一个版本，同一事务内完成，失败时一并撤销。
-            var restored = tasks.find(teamId, taskId).orElseThrow(CollaborationException::conflict);
-            tasks.handover(restored, owner, successor, actor.id());
+        if (target == NOT_STARTED) {
+            // 从取消时的分工判断是否需要追加新版本，避免漏掉取消期间离组的参与人。
+            var members = task.retainedAssignments(replace ? successor : owner, active);
+            if (replace || members.size() != task.assignments().size()) {
+                var restored = tasks.find(teamId, taskId).orElseThrow(CollaborationException::conflict);
+                tasks.reviseAssignments(restored, members, actor.id());
+            }
+            tasks.ensureCurrentPlan(projectId, taskId, actor.id());
         }
         return detail(actor, projectId, teamId, taskId);
     }
