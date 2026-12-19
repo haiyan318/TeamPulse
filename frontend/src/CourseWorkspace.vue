@@ -3,6 +3,8 @@ import { computed, onMounted, ref } from 'vue'
 import { ApiError, request } from './auth'
 import './workspace.css'
 import TeamPanel from './TeamPanel.vue'
+import SchedulePanel from './SchedulePanel.vue'
+import RiskPanel from './RiskPanel.vue'
 
 defineProps<{ teacher: boolean, accountId: number }>()
 const emit = defineEmits<{ expired: [] }>()
@@ -22,6 +24,8 @@ const project = ref(blank())
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
+const scheduleProject = ref<Project | null>(null)
+const riskProject = ref<Project | null>(null)
 
 async function run(action: () => Promise<void>) {
   if (busy.value) return
@@ -171,13 +175,23 @@ function closeProject(p: Project) {
           <strong>里程碑</strong>
           <span v-for="(m,i) in p.milestones" :key="i" class="milestone">{{ m.name }} · {{ m.dueDate }}</span>
         </div>
-        <div v-if="teacher && p.status === 'ACTIVE'" class="row">
-          <button class="link" :disabled="busy" @click="editProject(p)">编辑项目</button>
-          <button class="link danger" :disabled="busy" @click="closeProject(p)">关闭项目</button>
+        <div class="row">
+          <button class="secondary" :disabled="busy" @click="scheduleProject = p">计划与关键路径</button>
+          <button class="secondary" :disabled="busy" @click="riskProject = p">风险总览</button>
+          <template v-if="teacher && p.status === 'ACTIVE'">
+            <button class="link" :disabled="busy" @click="editProject(p)">编辑项目</button>
+            <button class="link danger" :disabled="busy" @click="closeProject(p)">关闭项目</button>
+          </template>
         </div>
         <TeamPanel :project-id="p.id" :project-name="p.name" :account-id="accountId"
           :closed="p.status !== 'ACTIVE'" :editable="teacher && p.status === 'ACTIVE'" @expired="emit('expired')" />
       </article>
+      <SchedulePanel v-if="scheduleProject" :project-id="scheduleProject.id" :project-name="scheduleProject.name"
+        :teacher="teacher" :closed="scheduleProject.status !== 'ACTIVE'"
+        @close="scheduleProject = null" @expired="emit('expired')" />
+      <RiskPanel v-if="riskProject" :project-id="riskProject.id" :project-name="riskProject.name"
+        :teacher="teacher" :closed="riskProject.status !== 'ACTIVE'"
+        @close="riskProject = null" @expired="emit('expired')" />
     </template>
   </section>
 </template>

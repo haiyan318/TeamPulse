@@ -17,22 +17,26 @@ public class TaskStatusService {
     private final ProjectRepository projects;
     private final TaskRepository tasks;
     private final HistoryRepository history;
+    private final SchedulePlanService schedules;
 
     public TaskStatusService(GroupService groups, ProjectRepository projects, TaskRepository tasks,
-                             HistoryRepository history) {
+                             HistoryRepository history, SchedulePlanService schedules) {
         this.groups = groups;
         this.projects = projects;
         this.tasks = tasks;
         this.history = history;
+        this.schedules = schedules;
     }
 
     public record Change(TaskStatus target, long rowVersion, String reason, Long successorMemberId) {}
-    public record Detail(Task task, List<TaskStatusHistory> history, boolean blocked, List<TaskStatus> allowed) {}
+    public record Detail(Task task, List<TaskStatusHistory> history, boolean blocked,
+                         TaskDependency.BlockingInfo blockingInfo, List<TaskStatus> allowed) {}
 
     public Detail detail(AccountProfile actor, long projectId, long teamId, long taskId) {
         var team = groups.visibleTeam(actor, projectId, teamId);
         var task = tasks.find(teamId, taskId).orElseThrow(CollaborationException::denied);
-        boolean blocked = history.blocked(taskId);
+        var blockingInfo = schedules.blockingForTask(projectId, taskId);
+        boolean blocked = blockingInfo.blocked();
         boolean writable = projects.project(projectId, false).orElseThrow().isEditable();
         List<TaskStatus> allowed = writable && canOperate(actor, team, task)
                 ? targets(task.status()).stream()
@@ -40,7 +44,7 @@ public class TaskStatusService {
                     .filter(t -> manager(actor, team) || (t != CANCELLED && task.status() != CANCELLED))
                     .filter(t -> !blocked || !needsDependencies(t)).toList()
                 : List.of();
-        return new Detail(task, history.history(taskId), blocked, allowed);
+        return new Detail(task, history.history(taskId), blocked, blockingInfo, allowed);
     }
 
     private static boolean manager(AccountProfile actor, Team team) {
@@ -96,21 +100,40 @@ public class TaskStatusService {
         if (needsDependencies(target) && history.blocked(taskId)) {
             throw new CollaborationException(Code.CONFLICT, "前置任务尚未完成，请先处理依赖关系");
         }
-        long owner = task.assignments().stream().filter(Task.Assignment::main).findFirst().orElseThrow().memberId();
-        boolean replace = target == NOT_STARTED && team.members().stream().noneMatch(m -> m.id() == owner && m.active());
+        long owner = task.ownerId();
+        var active = team.activeMemberIds();
+        boolean replace = target == NOT_STARTED && !active.contains(owner);
         Long successor = input.successorMemberId();
         if (replace) {
-            check(successor != null && team.members().stream().anyMatch(m -> m.id() == successor && m.active()),
+            check(successor != null && active.contains(successor),
                     "原负责人已离组或停用，请指定本组有效成员承接");
         } else {
             check(successor == null, "仅在恢复任务且原负责人失效时可指定承接人");
         }
         if (!history.transition(task, target, actor.id(), reason, null)) throw conflict();
-        if (replace) {
-            // 恢复与改派各留一个版本，同一事务内完成，失败时一并撤销。
-            var restored = tasks.find(teamId, taskId).orElseThrow(CollaborationException::conflict);
-            tasks.handover(restored, owner, successor, actor.id());
+        if (target == NOT_STARTED) {
+            // 从取消时的分工判断是否需要追加新版本，避免漏掉取消期间离组的参与人。
+            var members = task.retainedAssignments(replace ? successor : owner, active);
+            if (replace || members.size() != task.assignments().size()) {
+                var restored = tasks.find(teamId, taskId).orElseThrow(CollaborationException::conflict);
+                tasks.reviseAssignments(restored, members, actor.id());
+            }
+            tasks.ensureCurrentPlan(projectId, taskId, actor.id());
         }
         return detail(actor, projectId, teamId, taskId);
+    }
+
+    // R07 受控入口：仅由审核服务在同一事务内调用，保持状态写入单点约束（图 3-26、3-39、3-43）。
+    long transitionByReview(Task before, TaskStatus target, long operatorId, String reason, long evidenceId) {
+        if (!targets(before.status()).contains(target) || !needsReview(before.status(), target)) {
+            throw new CollaborationException(Code.CONFLICT, "当前状态不允许此审核流转，请刷新任务");
+        }
+        if (needsDependencies(target) && history.blocked(before.id())) {
+            throw new CollaborationException(Code.CONFLICT, "前置任务尚未完成，暂不能提交审核");
+        }
+        if (!history.transition(before, target, operatorId, reason, evidenceId)) {
+            throw conflict();
+        }
+        return before.rowVersion() + 1;
     }
 }

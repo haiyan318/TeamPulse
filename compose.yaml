@@ -17,6 +17,12 @@ services:
       - ./src/main/resources/db/004_project_versions.sql:/docker-entrypoint-initdb.d/004_project_versions.sql:ro
       - ./src/main/resources/db/004_task.sql:/docker-entrypoint-initdb.d/004_task.sql:ro
       - ./src/main/resources/db/005_status_handover.sql:/docker-entrypoint-initdb.d/005_status_handover.sql:ro
+      - ./src/main/resources/db/006_worklog_evidence.sql:/docker-entrypoint-initdb.d/006_worklog_evidence.sql:ro
+      - ./src/main/resources/db/006b_worklog_request_key.sql:/docker-entrypoint-initdb.d/006b_worklog_request_key.sql:ro
+      - ./src/main/resources/db/007_review_record.sql:/docker-entrypoint-initdb.d/007_review_record.sql:ro
+      - ./src/main/resources/db/008_dependency_policy.sql:/docker-entrypoint-initdb.d/008_dependency_policy.sql:ro
+      - ./src/main/resources/db/009_schedule_snapshot.sql:/docker-entrypoint-initdb.d/009_schedule_snapshot.sql:ro
+      - ./src/main/resources/db/010_risk_event.sql:/docker-entrypoint-initdb.d/010_risk_event.sql:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
       interval: 5s

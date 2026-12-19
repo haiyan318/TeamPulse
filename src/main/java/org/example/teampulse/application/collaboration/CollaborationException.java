@@ -1,12 +1,20 @@
 package org.example.teampulse.application.collaboration;
 
 public class CollaborationException extends RuntimeException {
-    public enum Code { INVALID_INPUT, FORBIDDEN, CONFLICT, PROJECT_CLOSED }
+    public enum Code { INVALID_INPUT, FORBIDDEN, CONFLICT, PROJECT_CLOSED, UNPROCESSABLE, STORAGE_FAILED }
     public final Code code;
+    public final String errorCode;
+    public final Object detail;
 
     public CollaborationException(Code code, String message) {
+        this(code, code.name(), message, null);
+    }
+
+    public CollaborationException(Code code, String errorCode, String message, Object detail) {
         super(message);
         this.code = code;
+        this.errorCode = errorCode;
+        this.detail = detail;
     }
 
     public static CollaborationException denied() {
@@ -23,6 +31,13 @@ public class CollaborationException extends RuntimeException {
 
     public static String required(String value, int max, String field) {
         check(value != null && !value.isBlank(), "请填写" + field);
+        String text = value.strip();
+        check(text.codePointCount(0, text.length()) <= max, field + "不能超过 " + max + " 字");
+        return text;
+    }
+
+    public static String optional(String value, int max, String field) {
+        if (value == null || value.isBlank()) return "";
         String text = value.strip();
         check(text.codePointCount(0, text.length()) <= max, field + "不能超过 " + max + " 字");
         return text;

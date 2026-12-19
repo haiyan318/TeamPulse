@@ -42,6 +42,7 @@ class JdbcHistoryRepository implements HistoryRepository {
                 VALUES (?,?,?,?,?,?,?)
                 """, before.id(), before.status().name(), target.name(), reason, operator, before.rowVersion()+1, evidenceId);
         jdbc.update("UPDATE project SET schedule_state_version=schedule_state_version+1 WHERE id=?", before.projectId());
+        jdbc.update("UPDATE critical_path_snapshot SET snapshot_status='EXPIRED' WHERE project_id=? AND snapshot_status='VALID'", before.projectId());
         return true;
     }
 }
