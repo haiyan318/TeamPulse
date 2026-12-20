@@ -5,6 +5,9 @@ import './workspace.css'
 import TeamPanel from './TeamPanel.vue'
 import SchedulePanel from './SchedulePanel.vue'
 import RiskPanel from './RiskPanel.vue'
+import DashboardPanel from './DashboardPanel.vue'
+import PeerReviewPanel from './PeerReviewPanel.vue'
+import ContributionPanel from './ContributionPanel.vue'
 
 defineProps<{ teacher: boolean, accountId: number }>()
 const emit = defineEmits<{ expired: [] }>()
@@ -26,6 +29,9 @@ const error = ref('')
 const notice = ref('')
 const scheduleProject = ref<Project | null>(null)
 const riskProject = ref<Project | null>(null)
+const dashboardProject = ref<Project | null>(null)
+const peerProject = ref<Project | null>(null)
+const contributionProject = ref<Project | null>(null)
 
 async function run(action: () => Promise<void>) {
   if (busy.value) return
@@ -176,6 +182,9 @@ function closeProject(p: Project) {
           <span v-for="(m,i) in p.milestones" :key="i" class="milestone">{{ m.name }} · {{ m.dueDate }}</span>
         </div>
         <div class="row">
+          <button class="secondary" :disabled="busy" @click="dashboardProject = p">进度看板</button>
+          <button class="secondary" :disabled="busy" @click="peerProject = p">组内互评</button>
+          <button class="secondary" :disabled="busy" @click="contributionProject = p">贡献分析</button>
           <button class="secondary" :disabled="busy" @click="scheduleProject = p">计划与关键路径</button>
           <button class="secondary" :disabled="busy" @click="riskProject = p">风险总览</button>
           <template v-if="teacher && p.status === 'ACTIVE'">
@@ -186,6 +195,12 @@ function closeProject(p: Project) {
         <TeamPanel :project-id="p.id" :project-name="p.name" :account-id="accountId"
           :closed="p.status !== 'ACTIVE'" :editable="teacher && p.status === 'ACTIVE'" @expired="emit('expired')" />
       </article>
+      <DashboardPanel v-if="dashboardProject" :project-id="dashboardProject.id" :project-name="dashboardProject.name"
+        :teacher="teacher" @close="dashboardProject = null" @expired="emit('expired')" />
+      <PeerReviewPanel v-if="peerProject" :project-id="peerProject.id" :project-name="peerProject.name"
+        :teacher="teacher" :account-id="accountId" @close="peerProject = null" @expired="emit('expired')" />
+      <ContributionPanel v-if="contributionProject" :project-id="contributionProject.id" :project-name="contributionProject.name"
+        :teacher="teacher" :account-id="accountId" @close="contributionProject = null" @expired="emit('expired')" />
       <SchedulePanel v-if="scheduleProject" :project-id="scheduleProject.id" :project-name="scheduleProject.name"
         :teacher="teacher" :closed="scheduleProject.status !== 'ACTIVE'"
         @close="scheduleProject = null" @expired="emit('expired')" />
