@@ -93,7 +93,16 @@ class JdbcContributionRepository implements ContributionRepository {
                 """, (rs, i) -> rs.getLong("id"), cycleId, revieweeId, indicatorCount);
         Map<String, BigDecimal> sums = new LinkedHashMap<>();
         Map<String, Integer> counts = new LinkedHashMap<>();
+        List<BigDecimal> reviewerMeans = new ArrayList<>();
         for (long sid : ids) {
+            List<BigDecimal> scores = jdbc.query("SELECT score FROM peer_review WHERE submission_id=? ORDER BY indicator_code",
+                    (rs, i) -> rs.getBigDecimal("score"), sid);
+            // 每位评价者：四维等权均值（原始精度，不舍入）
+            if (!scores.isEmpty()) {
+                BigDecimal s = BigDecimal.ZERO;
+                for (BigDecimal v : scores) s = s.add(v);
+                reviewerMeans.add(s.divide(BigDecimal.valueOf(scores.size()), 8, java.math.RoundingMode.HALF_UP));
+            }
             jdbc.query("SELECT indicator_code,score FROM peer_review WHERE submission_id=?",
                     new org.springframework.jdbc.core.RowCallbackHandler() {
                         @Override public void processRow(ResultSet r) throws SQLException {
@@ -107,7 +116,7 @@ class JdbcContributionRepository implements ContributionRepository {
         for (var e : sums.entrySet()) {
             averages.put(e.getKey(), e.getValue().divide(BigDecimal.valueOf(counts.get(e.getKey())), 4, java.math.RoundingMode.HALF_UP));
         }
-        return new PeerAggregate(ids.size(), averages);
+        return new PeerAggregate(ids.size(), averages, reviewerMeans);
     }
 
     private record MemberCtx(long accountId, String username, LocalDateTime cycleStart,
@@ -198,7 +207,7 @@ class JdbcContributionRepository implements ContributionRepository {
                 && cycle.scaleMin() == 1 && cycle.scaleMax() == 5;
         PeerAggregate agg = peerAggregate(cycleId, memberId, indicators.size());
         return new Contribution.PeerFact(agg.validCount(), minValidReviews, agg.validCount() >= minValidReviews,
-                agg.averages(), compatible);
+                agg.averages(), agg.reviewerMeans(), compatible);
     }
 
     @Override
@@ -214,11 +223,25 @@ class JdbcContributionRepository implements ContributionRepository {
 
     @Override
     public Optional<Contribution.InputSnapshot> snapshot(long snapshotId) {
-        return jdbc.query("SELECT * FROM input_snapshot WHERE id=?", (rs, i) -> new Contribution.InputSnapshot(
-                rs.getLong("id"), rs.getLong("project_id"), rs.getLong("cycle_id"),
+        return jdbc.query("SELECT * FROM input_snapshot WHERE id=?", (rs, i) -> mapSnapshot(rs), snapshotId)
+                .stream().findFirst();
+    }
+
+    @Override
+    public Optional<Contribution.InputSnapshot> findSnapshot(long projectId, long cycleId, long ruleVersionId,
+                                                             long memberId, LocalDateTime dataCutoff) {
+        return jdbc.query("""
+                SELECT * FROM input_snapshot WHERE project_id=? AND cycle_id=? AND rule_version_id=?
+                  AND member_id=? AND data_cutoff=?
+                """, (rs, i) -> mapSnapshot(rs), projectId, cycleId, ruleVersionId, memberId, dataCutoff)
+                .stream().findFirst();
+    }
+
+    private Contribution.InputSnapshot mapSnapshot(ResultSet rs) throws SQLException {
+        return new Contribution.InputSnapshot(rs.getLong("id"), rs.getLong("project_id"), rs.getLong("cycle_id"),
                 rs.getLong("rule_version_id"), rs.getLong("member_id"),
                 rs.getObject("data_cutoff", LocalDateTime.class), rs.getString("algorithm_version"),
                 rs.getString("schema_version"), rs.getString("facts_json"),
-                rs.getObject("created_at", LocalDateTime.class)), snapshotId).stream().findFirst();
+                rs.getObject("created_at", LocalDateTime.class));
     }
 }

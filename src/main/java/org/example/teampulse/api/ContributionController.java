@@ -5,6 +5,7 @@ import org.example.teampulse.application.auth.AccountProfile;
 import org.example.teampulse.application.evaluation.ContributionService;
 import org.example.teampulse.application.evaluation.ContributionService.RuleInput;
 import org.example.teampulse.application.evaluation.ContributionService.SnapshotInput;
+import org.example.teampulse.application.evaluation.ContributionService.GenerateInput;
 import org.example.teampulse.domain.Contribution;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
@@ -46,5 +47,24 @@ public class ContributionController {
     public ApiResponse<Contribution.InputSnapshot> freeze(@AuthenticationPrincipal AccountProfile actor,
             @PathVariable long projectId, @RequestBody SnapshotInput input) {
         return ApiResponse.of("OK", "评分输入已冻结", service.freeze(actor, projectId, input));
+    }
+
+    @PostMapping("/generate")
+    public ApiResponse<Contribution.Generation> generate(@AuthenticationPrincipal AccountProfile actor,
+            @PathVariable long projectId, @RequestBody GenerateInput input) {
+        return ApiResponse.of("OK", "贡献结果已生成", service.generate(actor, projectId, input));
+    }
+
+    @GetMapping("/review")
+    public ApiResponse<Contribution.Generation> review(@AuthenticationPrincipal AccountProfile actor,
+            @PathVariable long projectId, @RequestParam long cycleId, @RequestParam long memberId,
+            @RequestParam(required = false) Long resultId) {
+        return ApiResponse.of("OK", "复核明细", service.review(actor, projectId, cycleId, memberId, resultId));
+    }
+
+    @GetMapping("/me")
+    public ApiResponse<Contribution.MyResult> myResult(@AuthenticationPrincipal AccountProfile actor,
+            @PathVariable long projectId, @RequestParam long cycleId) {
+        return ApiResponse.of("OK", "本人贡献结果", service.myResult(actor, projectId, cycleId).orElse(null));
     }
 }

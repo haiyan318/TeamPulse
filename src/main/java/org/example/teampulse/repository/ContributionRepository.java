@@ -23,6 +23,9 @@ public interface ContributionRepository {
 
     long saveSnapshot(Contribution.InputSnapshot snapshot);
     Optional<Contribution.InputSnapshot> snapshot(long snapshotId);
+    Optional<Contribution.InputSnapshot> findSnapshot(long projectId, long cycleId, long ruleVersionId,
+                                                      long memberId, LocalDateTime dataCutoff);
 
-    record PeerAggregate(int validCount, Map<String, BigDecimal> averages) {}
+    /** validCount 完整有效提交数；averages 为展示用维度均值；reviewerMeans 为每位评价者的四维等权均值。 */
+    record PeerAggregate(int validCount, Map<String, BigDecimal> averages, List<BigDecimal> reviewerMeans) {}
 }

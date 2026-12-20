@@ -91,10 +91,10 @@ public record Contribution() {
             boolean recordSourceComplete, boolean hasValidRecord,
             List<Integer> qualityScores, String note) {}
 
-    /** 互评冻结事实：完整有效评价份数、各维度均值、是否兼容 P4_V1。 */
+    /** 互评冻结事实：完整有效评价份数、各维度均值、每位评价者四维均值（用于等权合成）、是否兼容 P4_V1。 */
     public record PeerFact(
             int validCount, int requiredCount, boolean sufficient,
-            Map<String, BigDecimal> averages, boolean compatible) {}
+            Map<String, BigDecimal> averages, List<BigDecimal> reviewerMeans, boolean compatible) {}
 
     /** 完整评分输入事实。 */
     public record Facts(

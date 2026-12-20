@@ -15,9 +15,11 @@ import org.example.teampulse.domain.PeerReview;
 import org.example.teampulse.repository.ContributionRepository;
 import org.example.teampulse.repository.MembershipRepository;
 import org.example.teampulse.repository.PeerReviewRepository;
+import org.example.teampulse.repository.ResultRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.example.teampulse.application.collaboration.CollaborationException.*;
@@ -33,20 +35,25 @@ public class ContributionService {
     private final ContributionRepository repo;
     private final MembershipRepository memberships;
     private final PeerReviewRepository reviews;
+    private final ResultRepository results;
     private final JsonMapper mapper;
 
     public ContributionService(ProjectService projectService, ContributionRepository repo,
-                               MembershipRepository memberships, PeerReviewRepository reviews, JsonMapper mapper) {
+                               MembershipRepository memberships, PeerReviewRepository reviews,
+                               ResultRepository results, JsonMapper mapper) {
         this.projectService = projectService;
         this.repo = repo;
         this.memberships = memberships;
         this.reviews = reviews;
+        this.results = results;
         this.mapper = mapper;
     }
 
     public record RuleInput(String name, long cycleId, String algorithmVersion, String dataCutoff,
                             Map<String, BigDecimal> weights, String paramsJson) {}
     public record SnapshotInput(long ruleVersionId, long cycleId, long memberId, String dataCutoff) {}
+    public record GenerateInput(long ruleVersionId, long cycleId, long memberId, String dataCutoff,
+                                String requestKey) {}
 
     // ==================== R13 规则版本与冻结输入 ====================
 
@@ -97,7 +104,7 @@ public class ContributionService {
         var agg = repo.peerAggregate(cycleId, targetMember, cycle.indicators().size());
         boolean sufficient = agg.validCount() >= cycle.minValidReviews();
         return new Contribution.PeerFact(agg.validCount(), cycle.minValidReviews(), sufficient,
-                agg.averages(), true);
+                agg.averages(), agg.reviewerMeans(), true);
     }
 
     /** 冻结评分输入：读取截至 dataCutoff 的协作事实，写入只读快照。 */
@@ -114,6 +121,121 @@ public class ContributionService {
         long snapshotId = repo.saveSnapshot(new Contribution.InputSnapshot(0, projectId, cycle.id(), rule.id(), target,
                 cutoff, rule.algorithmVersion(), "S1", facts, now()));
         return repo.snapshot(snapshotId).orElseThrow();
+    }
+
+    // ==================== R14 试算与生成 ====================
+
+    /** 生成/试算贡献结果。教师授权；同 requestKey 幂等；结果版本写入评价范围工作指针。 */
+    @Transactional
+    public Contribution.Generation generate(AccountProfile actor, long projectId, GenerateInput input) {
+        projectService.lockOwnedProject(actor, projectId);
+        check(input != null && input.ruleVersionId() > 0 && input.cycleId() > 0 && input.memberId() > 0,
+                "请指定规则版本、周期与成员");
+        String requestKey = required(input.requestKey(), 80, "请求键");
+        var rule = repo.rule(projectId, input.ruleVersionId()).orElseThrow(CollaborationException::denied);
+        check(rule.isActive(), "规则版本未激活，不能用于生成");
+        check(rule.cycleId() == input.cycleId(), "规则版本与周期不匹配");
+        var cycle = reviews.findCycle(projectId, input.cycleId()).orElseThrow(CollaborationException::denied);
+        long target = requireMemberOfProject(projectId, input.memberId());
+
+        LocalDateTime cutoff = input.dataCutoff() == null ? rule.dataCutoff() : parse(input.dataCutoff(), "数据截止时间");
+        // 幂等载荷：规则+周期+成员+截止+规则指纹
+        String payload = Hash.sha256(String.join("|", String.valueOf(rule.id()), String.valueOf(cycle.id()),
+                String.valueOf(target), cutoff.toString(), rule.peerPolicyFingerprint()));
+        var prior = results.receiptPayload(projectId, actor.id(), "CONTRIBUTION_GENERATE", requestKey);
+        if (prior.isPresent()) {
+            check(prior.get()[0].equals(payload), "相同请求键的载荷不一致，请使用新的请求键");
+            JsonNode cached = mapper.readTree(prior.get()[1]);
+            return cachedGeneration(cached);
+        }
+
+        // 采集冻结事实并写入不可变快照；相同输入范围复用已冻结快照。
+        var existing = repo.findSnapshot(projectId, cycle.id(), rule.id(), target, cutoff);
+        long snapshotId;
+        String factsJson;
+        if (existing.isPresent()) {
+            snapshotId = existing.get().id();
+            factsJson = existing.get().factsJson();
+        } else {
+            factsJson = repo.collectFacts(projectId, cycle.id(), target, cycle.startAt(), cutoff, rule.algorithmVersion());
+            snapshotId = repo.saveSnapshot(new Contribution.InputSnapshot(0, projectId, cycle.id(), rule.id(),
+                    target, cutoff, rule.algorithmVersion(), "S1", factsJson, now()));
+        }
+        Contribution.Facts facts = mapper.readValue(factsJson, new TypeReference<Contribution.Facts>() {});
+
+        ContributionCalculator.Outcome outcome = ContributionCalculator.calculate(facts, rule.weights());
+        List<Contribution.IndicatorScore> scores = new ArrayList<>();
+        for (String code : Contribution.INDICATORS) {
+            ContributionCalculator.Item it = outcome.items().get(code);
+            scores.add(new Contribution.IndicatorScore(code, it.value(), it.state() == Contribution.ScoreState.VALID ? it.value() : null,
+                    rule.weights().get(code), it.state(), it.reason(), it.numerator(), it.denominator()));
+        }
+        Contribution.ResultStatus status = outcome.publishable()
+                ? Contribution.ResultStatus.DRAFT : Contribution.ResultStatus.DATA_INSUFFICIENT;
+        results.ensureScope(projectId, cycle.id(), target);
+        long version = results.nextVersion(projectId, cycle.id(), target);
+        Contribution.Result result = new Contribution.Result(0, projectId, cycle.id(), target, version,
+                snapshotId, status, outcome.refScore(), outcome.displayScore(), outcome.reasonCode(), now());
+        long resultId = results.saveResult(result, scores, actor.id());
+        results.updateWorkPointer(projectId, cycle.id(), target, resultId);
+
+        Contribution.Generation gen = new Contribution.Generation(
+                new Contribution.Result(resultId, projectId, cycle.id(), target, version, snapshotId, status,
+                        outcome.refScore(), outcome.displayScore(), outcome.reasonCode(), result.createdAt()),
+                scores, outcome.publishable(), outcome.reasonCode());
+        Map<String, Object> responseBody = new LinkedHashMap<>();
+        responseBody.put("resultId", resultId);
+        responseBody.put("versionNo", version);
+        responseBody.put("status", status.name());
+        responseBody.put("refScore", outcome.refScore() == null ? null : outcome.refScore().toPlainString());
+        responseBody.put("displayScore", outcome.displayScore() == null ? null : outcome.displayScore().toPlainString());
+        responseBody.put("publishable", outcome.publishable());
+        responseBody.put("reasonCode", outcome.reasonCode());
+        String response = mapper.writeValueAsString(responseBody);
+        results.writeReceipt(projectId, actor.id(), "CONTRIBUTION_GENERATE", requestKey, payload, response, now());
+        return gen;
+    }
+
+    /** 复核：教师查看指定版本或当前工作版明细与工作指针。 */
+    public Contribution.Generation review(AccountProfile actor, long projectId, long cycleId,
+                                          long memberId, Long resultId) {
+        projectService.detail(actor, projectId);
+        long target = requireMemberOfProject(projectId, memberId);
+        Contribution.Result r;
+        if (resultId != null) {
+            r = results.result(resultId).orElseThrow(CollaborationException::denied);
+            check(r.projectId() == projectId && r.cycleId() == cycleId && r.memberId() == target,
+                    "指定版本不属于该范围");
+        } else {
+            var scope = results.scope(projectId, cycleId, target);
+            if (scope.currentWorkResultId() == null) {
+                return new Contribution.Generation(null, List.of(), false, "尚未生成当前工作版");
+            }
+            r = results.result(scope.currentWorkResultId()).orElseThrow();
+        }
+        List<Contribution.IndicatorScore> scores = results.scores(r.id());
+        boolean publishable = r.status() == Contribution.ResultStatus.DRAFT;
+        return new Contribution.Generation(r, scores, publishable, r.reasonCode());
+    }
+
+    /** 成员本人已发布结果查询。 */
+    public Optional<Contribution.MyResult> myResult(AccountProfile actor, long projectId, long cycleId) {
+        var ownTeams = memberships.teams(projectId, actor.id(), 0, 100);
+        long memberId = ownTeams.stream().flatMap(t -> t.members().stream())
+                .filter(m -> m.accountId() == actor.id()).findFirst().orElseThrow(CollaborationException::denied).id();
+        // 取该周期最新已发布版本
+        return results.resultsFor(projectId, cycleId, memberId).stream()
+                .filter(r -> r.status() == Contribution.ResultStatus.PUBLISHED)
+                .max(Comparator.comparingLong(Contribution.Result::versionNo))
+                .map(r -> new Contribution.MyResult(r.id(), cycleId, r.versionNo(), r.displayScore(),
+                        null, results.scores(r.id())));
+    }
+
+    private Contribution.Generation cachedGeneration(JsonNode cached) {
+        long resultId = cached.get("resultId").asLong();
+        Contribution.Result r = results.result(resultId).orElseThrow(CollaborationException::denied);
+        return new Contribution.Generation(r, results.scores(resultId),
+                cached.get("publishable").asBoolean(), cached.get("reasonCode").asString());
     }
 
     // ==================== 内部工具 ====================
