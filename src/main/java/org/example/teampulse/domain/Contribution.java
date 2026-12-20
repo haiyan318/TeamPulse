@@ -19,6 +19,11 @@ public record Contribution() {
     public static final List<String> P4_V1_DIMENSIONS = List.of(
             "协作配合", "沟通响应", "成果质量", "责任承担");
 
+    /** 冻结事实标记：无法恢复计划基线（不得用任务日期代替）。 */
+    public static final String PLAN_HISTORY_MISSING = "PLAN_HISTORY_MISSING";
+    /** 冻结事实标记：应评分对象缺少必需质量分。 */
+    public static final String QUALITY_MISSING = "QUALITY_MISSING";
+
     /** 评分规则版本。weights 为六项指标 0～1 权重，合计须为 1.0000。 */
     public record RuleVersion(
             long id, long projectId, long cycleId, long versionNo, String name,
@@ -57,9 +62,18 @@ public record Contribution() {
             long inputSnapshotId, ResultStatus status, BigDecimal refScore, BigDecimal displayScore,
             String reasonCode, LocalDateTime createdAt) {}
 
-    /** 生成/试算响应。 */
+    /** 生成/试算响应。currentWork 为当前工作版信息，与本次复核对象分开返回（D18）。 */
     public record Generation(
-            Result result, List<IndicatorScore> scores, boolean publishable, String hint) {}
+            Result result, List<IndicatorScore> scores, boolean publishable, String hint,
+            CurrentWork currentWork) {
+
+        public Generation(Result result, List<IndicatorScore> scores, boolean publishable, String hint) {
+            this(result, scores, publishable, hint, null);
+        }
+    }
+
+    /** 当前工作版指针快照：复核旧版本时用于对照，旧版不得呈现为可发布目标。 */
+    public record CurrentWork(Long resultId, Long versionNo, ResultStatus status, boolean publishable) {}
 
     /** 发布记录。 */
     public record Publication(
@@ -76,10 +90,29 @@ public record Contribution() {
             long memberId, long resultId, long versionNo, BigDecimal displayScore,
             LocalDateTime publishedAt) {}
 
-    /** 已发布集合视图，含稳定标识与分母。 */
+    /** 已发布集合视图，含稳定标识、分母、覆盖率与教师当前工作状态统计。 */
     public record PublicationSet(
             String publicationSetId, long projectId, Long teamId, long cycleId,
-            int denominator, List<PublicationEntry> entries, String sourceReadAt) {}
+            int denominator, List<PublicationEntry> entries, String sourceReadAt,
+            BigDecimal coverageRate, Map<String, Integer> statistics) {
+
+        public PublicationSet(String publicationSetId, long projectId, Long teamId, long cycleId,
+                              int denominator, List<PublicationEntry> entries, String sourceReadAt) {
+            this(publicationSetId, projectId, teamId, cycleId, denominator, entries, sourceReadAt, null, Map.of());
+        }
+    }
+
+    /** 受控报告引用：报告取数返回的固定引用，供按 reportId 做 FIXED 重读（D20）。 */
+    public record FixedReference(
+            String reportId, String mode, long projectId, Long teamId, long cycleId,
+            int denominator, List<Long> denominatorMemberIds, long resultId, long versionNo,
+            long ruleVersionId, String algorithmVersion, Map<String, BigDecimal> weights,
+            String paramsJson, String publicationSetId, String fixedAt) {}
+
+    /** FIXED 重读结果：原范围、分母、版本、配置与重新授权标记。 */
+    public record FixedReport(
+            FixedReference reference, List<PublicationEntry> entries, boolean reauthorized,
+            String readAt) {}
 
     // ===== 冻结评分输入事实（写入 input_snapshot.facts_json，一经写入只读） =====
 
@@ -89,7 +122,18 @@ public record Contribution() {
             String status, boolean completed, boolean onTime,
             boolean due, LocalDate plannedDueDate, String planVersion,
             boolean recordSourceComplete, boolean hasValidRecord,
-            List<Integer> qualityScores, String note) {}
+            List<Integer> qualityScores, String note) {
+
+        /** 计划基线无法恢复（不得退回任务日期）。 */
+        public boolean planHistoryMissing() {
+            return note != null && note.contains(PLAN_HISTORY_MISSING);
+        }
+
+        /** 应评分对象缺少必需质量分。 */
+        public boolean qualityMissing() {
+            return note != null && note.contains(QUALITY_MISSING);
+        }
+    }
 
     /** 互评冻结事实：完整有效评价份数、各维度均值、每位评价者四维均值（用于等权合成）、是否兼容 P4_V1。 */
     public record PeerFact(

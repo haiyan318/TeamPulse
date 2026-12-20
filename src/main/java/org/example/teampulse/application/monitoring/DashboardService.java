@@ -105,9 +105,19 @@ public class DashboardService {
         }
         long done = n(snap.counts(), "DONE");
         long cancelled = n(snap.counts(), "CANCELLED");
+        // D08：命中缓存时必须返回快照生成时间，而不是本次读取时间。
+        LocalDateTime evaluatedAt = snap.computedAt() == null ? now : snap.computedAt();
+        // D09：同范围、同时点展示逾期与阻塞明细，暂停单列。
+        List<Dashboard.AttentionItem> overdue = statistics.attention(projectId, scope.teamId(),
+                scope.crossTeam(), "OVERDUE", evaluatedAt);
+        List<Dashboard.AttentionItem> blocked = statistics.attention(projectId, scope.teamId(),
+                scope.crossTeam(), "BLOCKED", evaluatedAt);
+        List<Dashboard.AttentionItem> paused = statistics.attention(projectId, scope.teamId(),
+                scope.crossTeam(), "PAUSED", evaluatedAt);
         return new Dashboard.Overview(projectId, scope.teamId(), scope.scopeKey(),
                 snap.counts(), snap.activeTotal(), (int) done, (int) cancelled,
-                snap.completionRate(), now, didRefresh, hints(scope, snap));
+                snap.completionRate(), evaluatedAt, didRefresh, hints(scope, snap),
+                overdue, blocked, paused);
     }
 
     private Dashboard.Snapshot recompute(long projectId, Scope scope, ScheduleRepository.VersionTriple triple,
@@ -144,7 +154,12 @@ public class DashboardService {
         return hints;
     }
 
-    /** 下钻明细。status 为空时返回全部状态。 */
+    /**
+     * 下钻明细。status 为空时返回全部状态。
+     * D08：下钻不得与总览口径不一致——先按当前版本三元组同步刷新汇总，
+     * 若原总览已失效则以 stale=true 返回同步后的 counts，由前端一并刷新。
+     */
+    @Transactional
     public Dashboard.DetailPage detail(AccountProfile actor, long projectId, Long teamId, TaskStatus status,
                                        int pageNum, int pageSize) {
         Scope scope = resolveScope(actor, projectId, teamId);
@@ -153,11 +168,23 @@ public class DashboardService {
         if (scope.teamId() != null && scope.teamId() < 0) {
             return new Dashboard.DetailPage(List.of(), false, 0, pageNum, pageSize);
         }
+        var triple = schedules.versionTriple(projectId);
+        LocalDateTime now = now();
+        Dashboard.Snapshot snap = statistics.findSnapshot(projectId, scope.scopeKey(),
+                triple.depVersion(), triple.planVersionId(), triple.scheduleStateVersion()).orElse(null);
+        boolean stale = true;
+        if (snap != null && snap.isFresh(triple.depVersion(), triple.planVersionId(),
+                triple.scheduleStateVersion(), now, SNAPSHOT_TTL_MINUTES)) {
+            stale = false;
+        } else {
+            snap = recompute(projectId, scope, triple, now);
+        }
         long total = statistics.countDetail(projectId, scope.teamId(), scope.crossTeam(), status);
         List<Dashboard.DetailItem> rows = statistics.detail(projectId, scope.teamId(), scope.crossTeam(),
                 status, offset, pageSize + 1);
         boolean hasMore = rows.size() > pageSize;
-        return new Dashboard.DetailPage(rows.stream().limit(pageSize).toList(), hasMore, total, pageNum, pageSize);
+        return new Dashboard.DetailPage(rows.stream().limit(pageSize).toList(), hasMore, total, pageNum, pageSize,
+                stale, snap.counts(), snap.computedAt() == null ? now : snap.computedAt());
     }
 
     private static long n(Map<String, Long> map, String key) {

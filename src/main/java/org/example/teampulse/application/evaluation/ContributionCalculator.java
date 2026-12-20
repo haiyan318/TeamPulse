@@ -67,14 +67,22 @@ public final class ContributionCalculator {
 
         // EVIDENCE_QUALITY 成果质量 = 20 × 有效质量分均值（每任务多成果先等权，再按任务等权）
         List<BigDecimal> perTaskQuality = new ArrayList<>();
+        boolean qualityGap = false;
         for (Contribution.TaskFact t : responsible) {
             if (t.qualityScores() != null && !t.qualityScores().isEmpty()) {
                 BigDecimal sum = BigDecimal.ZERO;
                 for (int q : t.qualityScores()) sum = sum.add(BigDecimal.valueOf(q));
                 perTaskQuality.add(sum.divide(BigDecimal.valueOf(t.qualityScores().size()), 8, RoundingMode.HALF_UP));
+            } else if (t.qualityMissing()) {
+                // D15：应评分对象缺必需质量分时必须保留并显式缺失，不得被静默剔除后照常出分。
+                qualityGap = true;
             }
         }
-        if (perTaskQuality.isEmpty()) {
+        BigDecimal qualityWeight = weights.getOrDefault("EVIDENCE_QUALITY", BigDecimal.ZERO);
+        if (qualityGap && qualityWeight.compareTo(BigDecimal.ZERO) > 0) {
+            items.put("EVIDENCE_QUALITY", new Item(null, Contribution.ScoreState.MISSING,
+                    "应评分对象缺少必需质量分：缺失", "", ""));
+        } else if (perTaskQuality.isEmpty()) {
             items.put("EVIDENCE_QUALITY", new Item(null, Contribution.ScoreState.NOT_APPLICABLE,
                     "无有效成果或质量分：不适用", "", "0"));
         } else {
@@ -113,7 +121,7 @@ public final class ContributionCalculator {
                     "20×" + sum.toPlainString() + "÷" + responsible.size(), String.valueOf(responsible.size())));
         }
 
-        // 严格门槛：正权重项均可算，且存在有效责任任务与成果。
+        // 严格门槛：正权重项均可算；零权重缺项只保留说明，不阻断也不参与合成（D16）。
         boolean hasResponsible = !responsible.isEmpty();
         boolean hasEvidence = !perTaskQuality.isEmpty();
         List<String> blocked = new ArrayList<>();
@@ -122,22 +130,29 @@ public final class ContributionCalculator {
             Item it = items.get(code);
             if (it.blocking(w)) blocked.add(code + "(" + it.state() + ")");
         }
-        boolean publishable = hasResponsible && hasEvidence && blocked.isEmpty();
+        boolean needResponsible = weights.getOrDefault("TASK_COMPLETION", BigDecimal.ZERO).compareTo(BigDecimal.ZERO) > 0
+                || weights.getOrDefault("TASK_DIFFICULTY", BigDecimal.ZERO).compareTo(BigDecimal.ZERO) > 0;
+        boolean needEvidence = qualityWeight.compareTo(BigDecimal.ZERO) > 0;
+        boolean publishable = blocked.isEmpty()
+                && (!needResponsible || hasResponsible)
+                && (!needEvidence || hasEvidence);
 
         if (!publishable) {
-            String code = blocked.isEmpty()
-                    ? (!hasResponsible ? "NO_RESPONSIBLE_TASK" : "NO_EVIDENCE")
-                    : "BLOCKED:" + String.join(",", items.keySet().stream()
+            String code = !blocked.isEmpty() ? "BLOCKED:" + String.join(",", items.keySet().stream()
                             .filter(k -> items.get(k).blocking(weights.getOrDefault(k, BigDecimal.ZERO)))
-                            .limit(3).toList());
+                            .limit(3).toList())
+                    : (!hasResponsible ? "NO_RESPONSIBLE_TASK" : "NO_EVIDENCE");
             return new Outcome(items, null, null, false, code.length() > 64 ? code.substring(0, 64) : code);
         }
 
-        // 按原权重加权，从未舍入总分直接得到两种精度。
+        // 按原权重加权（不重分权重），从未舍入总分直接得到两种精度；零权重项不参与合成。
         BigDecimal totalScore = BigDecimal.ZERO;
         for (String code : Contribution.INDICATORS) {
             BigDecimal w = weights.getOrDefault(code, BigDecimal.ZERO);
-            totalScore = totalScore.add(items.get(code).value().multiply(w));
+            if (w.compareTo(BigDecimal.ZERO) <= 0) continue;
+            BigDecimal v = items.get(code).value();
+            if (v == null) continue;
+            totalScore = totalScore.add(v.multiply(w));
         }
         BigDecimal ref = totalScore.setScale(2, RoundingMode.HALF_UP);
         BigDecimal display = totalScore.setScale(1, RoundingMode.HALF_UP);

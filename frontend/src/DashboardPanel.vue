@@ -7,13 +7,21 @@ type Status = 'NOT_STARTED' | 'IN_PROGRESS' | 'REVIEWING' | 'DONE' | 'PAUSED' | 
 type Overview = {
   projectId: number, teamId: number | null, scopeKey: string,
   counts: Record<string, number>, activeTotal: number, doneCount: number, cancelledCount: number,
-  completionRate: string | null, evaluatedAt: string, refreshed: boolean, dataHints: string[]
+  completionRate: string | null, evaluatedAt: string, refreshed: boolean, dataHints: string[],
+  overdue: AttentionItem[], blocked: AttentionItem[], paused: AttentionItem[]
+}
+type AttentionItem = {
+  taskId: number, name: string, status: Status, ownerName: string, teamName: string,
+  dueDate: string | null, kind: string, reason: string
 }
 type DetailItem = {
   taskId: number, name: string, status: Status, ownerName: string, teamName: string,
   dueDate: string | null, plannedDays: number | null
 }
-type DetailPage = { items: DetailItem[], hasMore: boolean, total: number, pageNum: number, pageSize: number }
+type DetailPage = {
+  items: DetailItem[], hasMore: boolean, total: number, pageNum: number, pageSize: number,
+  stale: boolean, counts: Record<string, number>, evaluatedAt: string | null
+}
 
 const props = defineProps<{ projectId: number, projectName: string, teacher: boolean }>()
 const emit = defineEmits<{ close: [], expired: [] }>()
@@ -71,7 +79,12 @@ function loadDetail(status: Status, n = 1) {
   void run(async () => {
     const q = new URLSearchParams({ status, pageNum: String(n), pageSize: '20' })
     if (teamId.value) q.set('teamId', String(teamId.value))
-    detail.value = await request<DetailPage>('/projects/' + props.projectId + '/dashboard/detail?' + q.toString())
+    const page = await request<DetailPage>('/projects/' + props.projectId + '/dashboard/detail?' + q.toString())
+    detail.value = page
+    // D08：下钻发现原总览已失效时，同步刷新汇总与明细，避免两处口径不一致。
+    if (page.stale && overview.value) {
+      overview.value = { ...overview.value, counts: page.counts, evaluatedAt: page.evaluatedAt ?? overview.value.evaluatedAt }
+    }
   })
 }
 
@@ -122,6 +135,32 @@ onUnmounted(() => dialog.value?.close())
         </button>
       </div>
       <p v-for="h in overview.dataHints" :key="h" class="notice">{{ h }}</p>
+
+      <!-- D09：同范围同时点的逾期与阻塞明细，暂停单列。 -->
+      <div class="detail">
+        <h3>逾期任务 · {{ overview.overdue.length }} 项</h3>
+        <p v-if="!overview.overdue.length" class="sheet">暂无逾期任务。</p>
+        <ul v-else>
+          <li v-for="it in overview.overdue" :key="'o' + it.taskId">
+            {{ it.name }} · {{ it.ownerName }} · {{ it.teamName }} · 截止 {{ it.dueDate }} · {{ it.reason }}
+          </li>
+        </ul>
+        <h3>依赖阻塞 · {{ overview.blocked.length }} 项</h3>
+        <p v-if="!overview.blocked.length" class="sheet">暂无被前置任务阻塞的任务。</p>
+        <ul v-else>
+          <li v-for="it in overview.blocked" :key="'b' + it.taskId">
+            {{ it.name }} · {{ it.ownerName }} · {{ it.teamName }} · {{ it.reason }}
+          </li>
+        </ul>
+        <h3>已暂停 · {{ overview.paused.length }} 项</h3>
+        <p v-if="!overview.paused.length" class="sheet">暂无暂停任务。</p>
+        <ul v-else>
+          <li v-for="it in overview.paused" :key="'p' + it.taskId">
+            {{ it.name }} · {{ it.ownerName }} · {{ it.teamName }}
+          </li>
+        </ul>
+      </div>
+
       <div v-if="detail" class="detail">
         <div class="row">
           <h3>{{ statusLabels[drill as Status] }} · 共 {{ detail.total }} 项</h3>

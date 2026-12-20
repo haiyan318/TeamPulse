@@ -5,6 +5,7 @@ import './board.css'
 
 type Rule = {
   id: number, versionNo: number, name: string, status: string, algorithmVersion: string,
+  cycleId: number, effectiveAt: string, expiresAt: string | null,
   dataCutoff: string, weights: Record<string, number>, peerPolicyFingerprint: string
 }
 type IndicatorScore = {
@@ -14,7 +15,8 @@ type IndicatorScore = {
 type Generation = {
   result: { id: number, memberId: number, versionNo: number, status: string, refScore: number | null,
             displayScore: number | null, reasonCode: string } | null,
-  scores: IndicatorScore[], publishable: boolean, hint: string
+  scores: IndicatorScore[], publishable: boolean, hint: string,
+  currentWork: { resultId: number, versionNo: number, status: string, publishable: boolean } | null
 }
 type MyResult = {
   resultId: number, versionNo: number, displayScore: number | null, publishedAt: string,
@@ -22,7 +24,8 @@ type MyResult = {
 }
 type Publication = { resultId: number, publishedAt: string }
 type PubSet = {
-  publicationSetId: string, denominator: number,
+  publicationSetId: string, denominator: number, coverageRate: number | null,
+  statistics: Record<string, number>,
   entries: { memberId: number, resultId: number, versionNo: number, displayScore: number | null, publishedAt: string }[]
 }
 type Member = { id: number, accountId: number, username: string, active: boolean }
@@ -85,11 +88,18 @@ function load() {
 
 async function refresh() {
   rules.value = await request<Rule[]>('/projects/' + props.projectId + '/contributions/rules')
-  const page = await request<{ items: Team[], hasMore: boolean }>(
-    '/projects/' + props.projectId + '/teams?pageNum=1&pageSize=50')
-  teams.value = page.items
-  if (!teamId.value && page.items.length) teamId.value = page.items[0].id
-  if (!memberId.value && page.items.length && page.items[0].members.length) memberId.value = page.items[0].members[0].id
+  // D21：必须覆盖分页取回全部小组，否则新增小组后原组成员无法选择。
+  const items: Team[] = []
+  for (let pageNum = 1; pageNum <= 40; pageNum++) {
+    const page = await request<{ items: Team[], hasMore: boolean }>(
+      '/projects/' + props.projectId + '/teams?pageNum=' + pageNum + '&pageSize=50')
+    items.push(...page.items)
+    if (!page.hasMore || page.items.length === 0) break
+  }
+  teams.value = items
+  if (!items.some(t => t.id === teamId.value)) teamId.value = items.length ? items[0].id : 0
+  const members = membersOfTeam()
+  if (!members.some(m => m.id === memberId.value)) memberId.value = members.length ? members[0].id : 0
   if (!props.teacher) await fetchMine()
 }
 
@@ -124,10 +134,23 @@ function activate(r: Rule) {
   })
 }
 
+/** D22：按周期与有效时点选择适用规则；无唯一匹配时明确提示，禁止误提交。 */
+function activeRuleForCycle(): Rule | null {
+  const now = Date.now()
+  const candidates = rules.value.filter(r => r.status === 'ACTIVE' && r.cycleId === cycleId.value
+    && (!r.effectiveAt || new Date(r.effectiveAt.replace(' ', 'T')).getTime() <= now)
+    && (!r.expiresAt || new Date(r.expiresAt.replace(' ', 'T')).getTime() > now))
+  return candidates.length === 1 ? candidates[0] : null
+}
+
 function generate() {
   void run(async () => {
-    const active = rules.value.find(r => r.status === 'ACTIVE')
-    if (!active) { error.value = '请先激活一个规则版本'; return }
+    const active = activeRuleForCycle()
+    if (!active) {
+      error.value = '当前周期没有唯一适用的已激活规则版本，请先激活或检查规则有效期'
+      return
+    }
+    if (!memberId.value) { error.value = '请先选择成员'; return }
     generation.value = await request<Generation>('/projects/' + props.projectId + '/contributions/generate', 'POST', {
       ruleVersionId: active.id, cycleId: cycleId.value, memberId: memberId.value,
       dataCutoff: active.dataCutoff.replace('T', ' '), requestKey: crypto.randomUUID()
@@ -166,6 +189,13 @@ function onCycleChange() {
   myResult.value = undefined
   pubSet.value = undefined
   void run(refresh)
+}
+
+/** 切换小组：成员选择随之变化，必须清空上一名成员的复核结果与发布集合。 */
+function onTeamChange() {
+  const members = membersOfTeam()
+  memberId.value = members.length ? members[0].id : 0
+  onMemberChange()
 }
 
 /** 切换成员：清空复核结果与发布集合，避免误发上一名成员的成绩。 */
@@ -236,6 +266,12 @@ onUnmounted(() => dialog.value?.close())
       </div>
 
       <div class="row controls">
+        <label>小组
+          <select v-model="teamId" @change="onTeamChange()">
+            <option :value="0">请选择</option>
+            <option v-for="t in teams" :key="t.id" :value="t.id">{{ t.name }}</option>
+          </select>
+        </label>
         <label>成员
           <select v-model="memberId" @change="onMemberChange()">
             <option :value="0">请选择</option>
@@ -250,11 +286,17 @@ onUnmounted(() => dialog.value?.close())
 
     <template v-if="generation && generation.result">
       <div class="row stats-head">
-        <strong>v{{ generation.result.versionNo }} · {{ generation.result.status }}</strong>
+        <strong>复核对象 v{{ generation.result.versionNo }} · {{ generation.result.status }}</strong>
         <span>入库分 {{ generation.result.refScore ?? '—' }}</span>
         <span>展示分 {{ generation.result.displayScore ?? '—' }}</span>
         <span v-if="generation.result.reasonCode">{{ generation.result.reasonCode }}</span>
       </div>
+      <p v-if="generation.currentWork" class="notice">
+        当前工作版：v{{ generation.currentWork.versionNo }} · {{ generation.currentWork.status }}
+        <span v-if="generation.currentWork.resultId !== generation.result.id">
+          · 本次复核的不是当前工作版，不可发布
+        </span>
+      </p>
       <ul class="detail">
         <li v-for="s in generation.scores" :key="s.indicatorCode">
           {{ label[s.indicatorCode] }}：{{ s.score ?? '—' }} · 权重 {{ s.weight }}
@@ -265,7 +307,7 @@ onUnmounted(() => dialog.value?.close())
       <button v-if="generation.publishable && generation.result.status === 'DRAFT' && canPublish()"
         class="primary" :disabled="busy" @click="publish(generation.result!.id)">发布该版本</button>
       <p v-else-if="generation.result.status === 'DRAFT'" class="sheet">
-        该结果不属于当前所选成员，请重新点击「复核当前工作版」后再发布。
+        该结果不是当前所选成员的当前工作版，请重新点击「复核当前工作版」后再发布。
       </p>
     </template>
 
@@ -285,7 +327,11 @@ onUnmounted(() => dialog.value?.close())
 
     <div v-if="pubSet" class="detail">
       <h3>已发布集合 · {{ pubSet.publicationSetId }}</h3>
-      <p>分母 {{ pubSet.denominator }} · 已发布 {{ pubSet.entries.length }} 人</p>
+      <p>分母 {{ pubSet.denominator }} · 已发布 {{ pubSet.entries.length }} 人
+        · 覆盖率 {{ pubSet.coverageRate == null ? '不适用' : (pubSet.coverageRate * 100).toFixed(2) + '%' }}</p>
+      <p v-if="pubSet.statistics">当前工作状态：
+        <span v-for="(v, k) in pubSet.statistics" :key="k">{{ k }}={{ v }} </span>
+      </p>
       <ul>
         <li v-for="e in pubSet.entries" :key="e.memberId">
           成员 {{ e.memberId }} · v{{ e.versionNo }} · {{ e.displayScore ?? '—' }} · {{ e.publishedAt }}

@@ -25,4 +25,8 @@ public interface StatisticsRepository {
                                       TaskStatus status, long offset, int limit);
 
     long countDetail(long projectId, Long teamId, boolean crossTeam, TaskStatus status);
+
+    /** D09：同范围同时点的逾期 / 依赖阻塞 / 暂停明细。kind 取 OVERDUE / BLOCKED / PAUSED。 */
+    List<Dashboard.AttentionItem> attention(long projectId, Long teamId, boolean crossTeam,
+                                            String kind, LocalDateTime at);
 }

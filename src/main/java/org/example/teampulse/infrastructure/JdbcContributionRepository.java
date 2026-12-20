@@ -11,7 +11,9 @@ import org.example.teampulse.repository.ContributionRepository;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 @Repository
 class JdbcContributionRepository implements ContributionRepository {
@@ -77,26 +79,52 @@ class JdbcContributionRepository implements ContributionRepository {
                 rs.getLong("created_by"), rs.getObject("created_at", LocalDateTime.class));
     }
 
+    /**
+     * D04：同一项目+周期在同一时点最多一套有效规则。
+     * 先把同范围仍有效的旧版原子置为失效（保留历史与失效时间），再激活目标版本。
+     */
     @Override
-    public boolean activateRule(long projectId, long ruleId) {
-        return jdbc.update("UPDATE rule_version SET status='ACTIVE' WHERE project_id=? AND id=? AND status='DRAFT'",
-                projectId, ruleId) == 1;
+    public boolean activateRule(long projectId, long ruleId, LocalDateTime at) {
+        jdbc.update("""
+                UPDATE rule_version SET status='DISABLED', expires_at=?
+                WHERE project_id=? AND status='ACTIVE' AND expires_at IS NULL AND id<>?
+                  AND cycle_id=(SELECT cycle_id FROM rule_version WHERE id=? AND project_id=?)
+                """, at, projectId, ruleId, ruleId, projectId);
+        return jdbc.update("""
+                UPDATE rule_version SET status='ACTIVE', effective_at=?, expires_at=NULL
+                WHERE project_id=? AND id=? AND status='DRAFT'
+                """, at, projectId, ruleId) == 1;
     }
 
     @Override
     public PeerAggregate peerAggregate(long cycleId, long revieweeId, int indicatorCount) {
+        return peerAggregate(cycleId, revieweeId, indicatorCount, null);
+    }
+
+    @Override
+    public PeerAggregate peerAggregate(long cycleId, long revieweeId, int indicatorCount, LocalDateTime cutoff) {
         // 只采用完整有效提交：分值行数恰为维度数；同一评价者只算一份（唯一键已保证）。
-        List<Long> ids = jdbc.query("""
+        // D03：冻结输入必须按提交时间过滤，不得提前计入截止之后的评价。
+        String sql = """
                 SELECT s.id FROM peer_review_submission s
                 WHERE s.cycle_id=? AND s.reviewee_id=?
                   AND (SELECT COUNT(*) FROM peer_review p WHERE p.submission_id=s.id)=?
-                """, (rs, i) -> rs.getLong("id"), cycleId, revieweeId, indicatorCount);
+                """;
+        List<Long> ids = cutoff == null
+                ? jdbc.query(sql, (rs, i) -> rs.getLong("id"), cycleId, revieweeId, indicatorCount)
+                : jdbc.query(sql + " AND s.submitted_at<=?",
+                        (rs, i) -> rs.getLong("id"), cycleId, revieweeId, indicatorCount, cutoff);
         Map<String, BigDecimal> sums = new LinkedHashMap<>();
         Map<String, Integer> counts = new LinkedHashMap<>();
         List<BigDecimal> reviewerMeans = new ArrayList<>();
+        boolean integral = true;
         for (long sid : ids) {
             List<BigDecimal> scores = jdbc.query("SELECT score FROM peer_review WHERE submission_id=? ORDER BY indicator_code",
                     (rs, i) -> rs.getBigDecimal("score"), sid);
+            // D10：P4_V1 为整数策略，原始分出现小数即视为量表不兼容。
+            for (BigDecimal v : scores) {
+                if (v != null && v.stripTrailingZeros().scale() > 0) integral = false;
+            }
             // 每位评价者：四维等权均值（原始精度，不舍入）
             if (!scores.isEmpty()) {
                 BigDecimal s = BigDecimal.ZERO;
@@ -116,18 +144,31 @@ class JdbcContributionRepository implements ContributionRepository {
         for (var e : sums.entrySet()) {
             averages.put(e.getKey(), e.getValue().divide(BigDecimal.valueOf(counts.get(e.getKey())), 4, java.math.RoundingMode.HALF_UP));
         }
-        return new PeerAggregate(ids.size(), averages, reviewerMeans);
+        return new PeerAggregate(ids.size(), averages, reviewerMeans, integral);
     }
 
     private record MemberCtx(long accountId, String username, LocalDateTime cycleStart,
                              LocalDateTime cycleEnd, int minValidReviews) {}
 
     private record TaskRow(long id, String name, int difficulty, long ownerId, String status,
-                           LocalDate plannedDue, Integer planVersion) {}
+                           LocalDate taskDue, LocalDateTime createdAt) {}
+
+    private record Assignment(long memberId, int difficulty, long revision) {}
+
+    private record StatusAt(String status, LocalDateTime changedAt, long rowVersion, boolean fromHistory) {}
+
+    private record PlanAt(Long planVersionId, Long planItemId, Long versionNo, LocalDate plannedDue,
+                          String selection) {}
+
+    private record ReviewAt(long id, long evidenceId, String action, Integer qualityScore,
+                            LocalDateTime createdAt) {}
+
+    private record LogAt(long id, String asOfStatus, Long asOfVerificationId,
+                         String currentStatus, LocalDateTime verifiedAt) {}
 
     @Override
     public String collectFacts(long projectId, long cycleId, long memberId, LocalDateTime cycleStart,
-                               LocalDateTime dataCutoff, String algorithmVersion) {
+                               LocalDateTime dataCutoff, Contribution.RuleVersion rule) {
         MemberCtx m = jdbc.query("""
                 SELECT m.account_id, u.username,
                        c.start_at AS cycle_start, c.end_at AS cycle_end, c.min_valid_reviews
@@ -139,82 +180,252 @@ class JdbcContributionRepository implements ContributionRepository {
                 rs.getInt("min_valid_reviews")), projectId, memberId, cycleId)
                 .stream().findFirst().orElseThrow();
 
-        List<Contribution.TaskFact> tasks = collectTasks(projectId, memberId, m.accountId(), cycleStart, dataCutoff);
-        Contribution.PeerFact peer = collectPeer(cycleId, memberId, m.minValidReviews(), algorithmVersion);
+        List<Map<String, Object>> trace = new ArrayList<>();
+        List<Contribution.TaskFact> tasks = collectTasks(projectId, memberId, m.accountId(),
+                cycleStart, dataCutoff, trace);
+        Contribution.PeerFact peer = collectPeer(cycleId, memberId, m.minValidReviews(),
+                rule.algorithmVersion(), dataCutoff);
 
         Contribution.Facts facts = new Contribution.Facts(
                 memberId, m.accountId(), m.username(), m.cycleStart(), m.cycleEnd(),
-                dataCutoff, "Asia/Shanghai", algorithmVersion, tasks, peer);
-        return mapper.writeValueAsString(facts);
+                dataCutoff, "Asia/Shanghai", rule.algorithmVersion(), tasks, peer);
+
+        // D17：快照必须自带规则参数、六项权重与可追溯的核对/计划/审核版本依据。
+        ObjectNode root = (ObjectNode) mapper.readTree(mapper.writeValueAsString(facts));
+        Map<String, Object> ruleInfo = new LinkedHashMap<>();
+        ruleInfo.put("ruleVersionId", rule.id());
+        ruleInfo.put("versionNo", rule.versionNo());
+        ruleInfo.put("name", rule.name());
+        ruleInfo.put("algorithmVersion", rule.algorithmVersion());
+        ruleInfo.put("peerPolicyFingerprint", rule.peerPolicyFingerprint());
+        ruleInfo.put("minValidReviews", rule.minValidReviews());
+        ruleInfo.put("dataCutoff", String.valueOf(rule.dataCutoff()));
+        ruleInfo.put("paramsJson", rule.paramsJson());
+        ruleInfo.put("weights", rule.weights());
+        root.set("rule", mapper.readTree(mapper.writeValueAsString(ruleInfo)));
+        Map<String, Object> basis = new LinkedHashMap<>();
+        basis.put("cycleStart", String.valueOf(cycleStart));
+        basis.put("dataCutoff", String.valueOf(dataCutoff));
+        basis.put("tasks", trace);
+        root.set("traceBasis", mapper.readTree(mapper.writeValueAsString(basis)));
+        return mapper.writeValueAsString(root);
     }
 
-    /**
-     * 读取计划版本号。schedule_plan_version.version_no 为 BIGINT，驱动返回 Long；
-     * 直接 (Integer) 强转会在存在有效计划版本时抛 ClassCastException（HTTP 500），故按 Number 统一转换。
-     */
+    /** 读取计划版本号。schedule_plan_version.version_no 为 BIGINT，驱动返回 Long。 */
     private static Integer planVersionOf(ResultSet rs) throws SQLException {
         Object v = rs.getObject("plan_version");
         return v == null ? null : ((Number) v).intValue();
     }
 
+    private static Long longOrNull(ResultSet rs, String column) throws SQLException {
+        Object v = rs.getObject(column);
+        return v == null ? null : ((Number) v).longValue();
+    }
+
     private List<Contribution.TaskFact> collectTasks(long projectId, long memberId, long ownerAccountId,
-                                                     LocalDateTime cycleStart, LocalDateTime dataCutoff) {
+                                                     LocalDateTime cycleStart, LocalDateTime dataCutoff,
+                                                     List<Map<String, Object>> trace) {
         List<Contribution.TaskFact> out = new ArrayList<>();
         List<TaskRow> rows = jdbc.query("""
-                SELECT t.id, t.name, t.difficulty, t.owner_id, t.status, t.due_date,
-                       COALESCE(pi.planned_due_date, t.due_date) AS planned_due,
-                       pv.version_no AS plan_version
+                SELECT t.id, t.name, t.difficulty, t.owner_id, t.status, t.due_date, t.created_at
                 FROM task t
-                LEFT JOIN schedule_plan_item pi ON pi.task_id=t.id
-                  AND pi.plan_version_id=(SELECT spv.id FROM schedule_plan_version spv
-                      WHERE spv.project_id=t.project_id AND spv.effective_at<=?
-                      ORDER BY spv.version_no DESC LIMIT 1)
-                LEFT JOIN schedule_plan_version pv ON pv.id=pi.plan_version_id
-                WHERE t.project_id=? AND t.owner_id=? AND t.created_at<=? AND t.status<>'CANCELLED'
+                WHERE t.project_id=? AND t.created_at<=?
                 ORDER BY t.id
                 """, (rs, i) -> new TaskRow(rs.getLong("id"), rs.getString("name"), rs.getInt("difficulty"),
                 rs.getLong("owner_id"), rs.getString("status"),
-                rs.getObject("planned_due", LocalDate.class), planVersionOf(rs)),
-                cycleStart, projectId, memberId, dataCutoff);
+                rs.getObject("due_date", LocalDate.class), rs.getObject("created_at", LocalDateTime.class)),
+                projectId, dataCutoff);
+
         for (TaskRow r : rows) {
             long taskId = r.id();
-            LocalDate plannedDue = r.plannedDue();
+            // D13：按截止时有效的分工取数，而不是任务当前负责人。
+            Assignment asOf = assignmentAt(taskId, dataCutoff);
+            long ownerId = asOf == null ? r.ownerId() : asOf.memberId();
+            if (ownerId != memberId) continue;
+            int difficulty = asOf == null ? r.difficulty() : asOf.difficulty();
+
+            // D13：按截止时有效的任务状态取数，取消/改派发生在截止之后不得影响本次冻结。
+            StatusAt statusAt = statusAt(taskId, r.status(), dataCutoff);
+            if ("CANCELLED".equals(statusAt.status())) continue;
+
+            // D02：计划基线。既有任务取周期起点版本；周期中新任务取截止前首个包含该任务的生效计划项。
+            PlanAt plan = planAt(projectId, taskId, r.createdAt(), cycleStart, dataCutoff);
+            LocalDate plannedDue = plan == null ? null : plan.plannedDue();
+            boolean planMissing = plan == null;
             boolean due = plannedDue != null && !plannedDue.plusDays(1).atStartOfDay().isAfter(dataCutoff);
-            List<LocalDateTime> approvals = jdbc.query("""
-                    SELECT created_at FROM review_record
-                    WHERE task_id=? AND action='APPROVE' AND created_at<=? ORDER BY created_at
-                    """, (rs, i) -> rs.getObject("created_at", LocalDateTime.class), taskId, dataCutoff);
-            boolean statusDone = "DONE".equals(r.status());
-            boolean completed = statusDone && !approvals.isEmpty();
-            boolean onTime = completed && plannedDue != null
-                    && !approvals.get(0).isAfter(plannedDue.plusDays(1).atStartOfDay());
-            long validRecords = Objects.requireNonNull(jdbc.queryForObject("""
-                    SELECT COUNT(*) FROM work_log
-                    WHERE task_id=? AND author_id=? AND verify_status='VERIFIED' AND verified_at<=?
-                    """, Long.class, taskId, ownerAccountId, dataCutoff));
-            List<Integer> quality = jdbc.query("""
-                    SELECT quality_score FROM review_record
-                    WHERE task_id=? AND action='APPROVE' AND quality_score IS NOT NULL AND created_at<=?
-                    """, (rs, i) -> rs.getInt("quality_score"), taskId, dataCutoff);
-            out.add(new Contribution.TaskFact(taskId, r.name(), r.difficulty(), r.ownerId(), r.status(),
-                    completed, onTime, due, plannedDue, r.planVersion() == null ? null : "V" + r.planVersion(),
-                    true, validRecords > 0, quality, completed ? "" : "未完成或缺完成性审核"));
+
+            // D14：每个成果只认截止时仍有效的最后一条审核动作；被重开的旧批准作废。
+            List<ReviewAt> effective = effectiveReviews(taskId, dataCutoff);
+            boolean statusDone = "DONE".equals(statusAt.status());
+            boolean completed = statusDone && !effective.isEmpty();
+            LocalDateTime completedAt = statusAt.fromHistory() && statusDone
+                    ? statusAt.changedAt()
+                    : effective.stream().map(ReviewAt::createdAt).filter(Objects::nonNull)
+                            .min(Comparator.naturalOrder()).orElse(null);
+            boolean onTime = completed && plannedDue != null && completedAt != null
+                    && !completedAt.isAfter(plannedDue.plusDays(1).atStartOfDay());
+
+            List<Integer> quality = new ArrayList<>();
+            List<Long> reviewIds = new ArrayList<>();
+            for (ReviewAt rv : effective) {
+                reviewIds.add(rv.id());
+                if (rv.qualityScore() != null) quality.add(rv.qualityScore());
+            }
+
+            // D13：工作记录核对按截止时的核对历史取数，而不是当前状态。
+            List<LogAt> logs = logsAt(taskId, ownerAccountId, dataCutoff);
+            List<Long> verificationIds = new ArrayList<>();
+            long validRecords = 0;
+            for (LogAt lg : logs) {
+                boolean valid;
+                if (lg.asOfStatus() != null) {
+                    valid = "VERIFIED".equals(lg.asOfStatus());
+                    if (lg.asOfVerificationId() != null) verificationIds.add(lg.asOfVerificationId());
+                } else {
+                    valid = "VERIFIED".equals(lg.currentStatus()) && lg.verifiedAt() != null
+                            && !lg.verifiedAt().isAfter(dataCutoff);
+                }
+                if (valid) validRecords++;
+            }
+
+            // D15：保留应评分对象；已完成但缺必需质量分时标记，不得被静默剔除。
+            List<String> notes = new ArrayList<>();
+            if (planMissing) notes.add(Contribution.PLAN_HISTORY_MISSING);
+            if (completed && quality.isEmpty()) notes.add(Contribution.QUALITY_MISSING);
+            if (!completed) notes.add("未完成或缺完成性审核");
+
+            Map<String, Object> t = new LinkedHashMap<>();
+            t.put("taskId", taskId);
+            t.put("assignmentRevision", asOf == null ? null : asOf.revision());
+            t.put("statusRowVersion", statusAt.rowVersion());
+            t.put("statusFromHistory", statusAt.fromHistory());
+            t.put("planSelection", plan == null ? "MISSING" : plan.selection());
+            t.put("planVersionId", plan == null ? null : plan.planVersionId());
+            t.put("planItemId", plan == null ? null : plan.planItemId());
+            t.put("planVersionNo", plan == null ? null : plan.versionNo());
+            t.put("reviewRecordIds", reviewIds);
+            t.put("workLogVerificationIds", verificationIds);
+            trace.add(t);
+
+            out.add(new Contribution.TaskFact(taskId, r.name(), difficulty, ownerId, statusAt.status(),
+                    completed, onTime, due, plannedDue,
+                    plan == null || plan.versionNo() == null ? null : "V" + plan.versionNo(),
+                    true, validRecords > 0, quality, String.join(";", notes)));
         }
         return out;
     }
 
+    /** 截止时有效的任务分工：取 effective_at<=cutoff 的最大 revision，优先主责。 */
+    private Assignment assignmentAt(long taskId, LocalDateTime cutoff) {
+        List<Assignment> rows = jdbc.query("""
+                SELECT member_id, difficulty, revision FROM task_assignment
+                WHERE task_id=? AND effective_at<=?
+                  AND revision=(SELECT MAX(revision) FROM task_assignment WHERE task_id=? AND effective_at<=?)
+                ORDER BY is_main DESC, member_id
+                """, (rs, i) -> new Assignment(rs.getLong("member_id"), rs.getInt("difficulty"), rs.getLong("revision")),
+                taskId, cutoff, taskId, cutoff);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /** 截止时有效的任务状态：取 changed_at<=cutoff 的最后一条状态历史。 */
+    private StatusAt statusAt(long taskId, String currentStatus, LocalDateTime cutoff) {
+        List<StatusAt> rows = jdbc.query("""
+                SELECT to_status, changed_at, row_version FROM task_status_history
+                WHERE task_id=? AND changed_at<=?
+                ORDER BY row_version DESC, changed_at DESC
+                """, (rs, i) -> new StatusAt(rs.getString("to_status"),
+                rs.getObject("changed_at", LocalDateTime.class), rs.getLong("row_version"), true),
+                taskId, cutoff);
+        return rows.isEmpty() ? new StatusAt(currentStatus, null, 0, false) : rows.get(0);
+    }
+
+    /**
+     * D02：计划基线选取。
+     * 既有任务（创建于周期起点之前）取周期起点生效的版本；周期中新任务取截止前首个包含该任务的生效计划项。
+     * 两者都取不到时返回 null，由上层标记 PLAN_HISTORY_MISSING（不得退回任务日期）。
+     */
+    private PlanAt planAt(long projectId, long taskId, LocalDateTime taskCreatedAt,
+                          LocalDateTime cycleStart, LocalDateTime cutoff) {
+        boolean existing = taskCreatedAt != null && !taskCreatedAt.isAfter(cycleStart);
+        if (existing) {
+            List<PlanAt> rows = jdbc.query("""
+                    SELECT pi.plan_version_id, pi.id, spv.version_no, pi.planned_due_date
+                    FROM schedule_plan_item pi JOIN schedule_plan_version spv ON spv.id=pi.plan_version_id
+                    WHERE pi.task_id=? AND pi.project_id=?
+                      AND spv.id=(SELECT s2.id FROM schedule_plan_version s2
+                                  WHERE s2.project_id=? AND s2.effective_at<=?
+                                  ORDER BY s2.version_no DESC LIMIT 1)
+                    """, (rs, i) -> new PlanAt(longOrNull(rs, "plan_version_id"), longOrNull(rs, "id"),
+                    longOrNull(rs, "version_no"), rs.getObject("planned_due_date", LocalDate.class),
+                    "CYCLE_START"),
+                    taskId, projectId, projectId, cycleStart);
+            return rows.isEmpty() ? null : rows.get(0);
+        }
+        List<PlanAt> rows = jdbc.query("""
+                SELECT pi.plan_version_id, pi.id, spv.version_no, pi.planned_due_date
+                FROM schedule_plan_item pi JOIN schedule_plan_version spv ON spv.id=pi.plan_version_id
+                WHERE pi.task_id=? AND pi.project_id=? AND spv.effective_at<=?
+                ORDER BY spv.effective_at ASC, spv.version_no ASC
+                """, (rs, i) -> new PlanAt(longOrNull(rs, "plan_version_id"), longOrNull(rs, "id"),
+                longOrNull(rs, "version_no"), rs.getObject("planned_due_date", LocalDate.class),
+                "FIRST_IN_CYCLE"),
+                taskId, projectId, cutoff);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /** D14：每个成果只保留截止时最后一条审核动作，且该动作须为 APPROVE。 */
+    private List<ReviewAt> effectiveReviews(long taskId, LocalDateTime cutoff) {
+        List<ReviewAt> all = jdbc.query("""
+                SELECT id, evidence_id, action, quality_score, created_at FROM review_record
+                WHERE task_id=? AND created_at<=? ORDER BY created_at, id
+                """, (rs, i) -> new ReviewAt(rs.getLong("id"), rs.getLong("evidence_id"), rs.getString("action"),
+                rs.getObject("quality_score") == null ? null : ((Number) rs.getObject("quality_score")).intValue(),
+                rs.getObject("created_at", LocalDateTime.class)), taskId, cutoff);
+        Map<Long, ReviewAt> latestByEvidence = new LinkedHashMap<>();
+        for (ReviewAt r : all) latestByEvidence.put(r.evidenceId(), r);
+        List<ReviewAt> effective = new ArrayList<>();
+        for (ReviewAt r : latestByEvidence.values()) {
+            if ("APPROVE".equals(r.action())) effective.add(r);
+        }
+        effective.sort(Comparator.comparingLong(ReviewAt::id));
+        return effective;
+    }
+
+    /** D13：截止时的核对历史优先；无核对历史时回退到工作记录当前核对状态。 */
+    private List<LogAt> logsAt(long taskId, long authorAccountId, LocalDateTime cutoff) {
+        return jdbc.query("""
+                SELECT w.id, w.verify_status, w.verified_at,
+                       (SELECT v.status FROM work_log_verification v
+                         WHERE v.work_log_id=w.id AND v.verified_at<=?
+                         ORDER BY v.verified_at DESC, v.id DESC LIMIT 1) AS asof_status,
+                       (SELECT v.id FROM work_log_verification v
+                         WHERE v.work_log_id=w.id AND v.verified_at<=?
+                         ORDER BY v.verified_at DESC, v.id DESC LIMIT 1) AS asof_id
+                FROM work_log w
+                WHERE w.task_id=? AND w.author_id=? AND w.created_at<=?
+                ORDER BY w.id
+                """, (rs, i) -> new LogAt(rs.getLong("id"), rs.getString("asof_status"),
+                longOrNull(rs, "asof_id"), rs.getString("verify_status"),
+                rs.getObject("verified_at", LocalDateTime.class)),
+                cutoff, cutoff, taskId, authorAccountId, cutoff);
+    }
+
     private record CycleCfg(String indicatorsJson, int scaleMin, int scaleMax) {}
 
-    private Contribution.PeerFact collectPeer(long cycleId, long memberId, int minValidReviews, String algorithmVersion) {
+    private Contribution.PeerFact collectPeer(long cycleId, long memberId, int minValidReviews,
+                                              String algorithmVersion, LocalDateTime cutoff) {
         CycleCfg cycle = jdbc.query("SELECT indicators_json,scale_min,scale_max FROM review_cycle WHERE id=?",
                 (rs, i) -> new CycleCfg(rs.getString("indicators_json"), rs.getInt("scale_min"), rs.getInt("scale_max")),
                 cycleId).stream().findFirst().orElseThrow();
         List<String> indicators = mapper.readValue(cycle.indicatorsJson(), new TypeReference<List<String>>() {});
-        boolean compatible = Contribution.ALGORITHM_P4_V1.equals(algorithmVersion)
+        boolean p4 = Contribution.ALGORITHM_P4_V1.equals(algorithmVersion);
+        PeerAggregate agg = peerAggregate(cycleId, memberId, indicators.size(), cutoff);
+        // D10：整数策略要求原始分均为整数；允许小数的量表不得绑定 P4_V1。
+        boolean compatible = p4
                 && new HashSet<>(indicators).equals(new HashSet<>(Contribution.P4_V1_DIMENSIONS))
                 && indicators.size() == 4
-                && cycle.scaleMin() == 1 && cycle.scaleMax() == 5;
-        PeerAggregate agg = peerAggregate(cycleId, memberId, indicators.size());
+                && cycle.scaleMin() == 1 && cycle.scaleMax() == 5
+                && agg.integral();
         return new Contribution.PeerFact(agg.validCount(), minValidReviews, agg.validCount() >= minValidReviews,
                 agg.averages(), agg.reviewerMeans(), compatible);
     }

@@ -119,15 +119,16 @@ class GenerationTests {
         changed.put("dataCutoff", "2026-10-23 18:00:00");
         rawCall(teacher, "POST", "/projects/" + c.pid() + "/contributions/generate", changed, 400);
 
-        // 新键生成：版本递增，均为 DATA_INSUFFICIENT
+        // D05：已有工作指针时换键首算返回已有版本，不新增版本（重新取数须走修正流程）
         var gen2 = call(teacher, "POST", "/projects/" + c.pid() + "/contributions/generate",
                 genInput(c, "key-2"), 200);
-        assertEquals(2, gen2.at("/result/versionNo").asInt());
+        assertEquals(1, gen2.at("/result/versionNo").asInt());
+        assertEquals(resultId, gen2.at("/result/id").asLong());
 
         // 复核：读取当前工作版
         var review = call(teacher, "GET", "/projects/" + c.pid() + "/contributions/review?cycleId="
                 + c.cycleId() + "&memberId=" + c.m1(), null, 200);
-        assertEquals(2, review.at("/result/versionNo").asInt());
+        assertEquals(1, review.at("/result/versionNo").asInt());
         assertEquals(6, review.get("scores").size());
 
         // 学生未发布时看不到本人结果

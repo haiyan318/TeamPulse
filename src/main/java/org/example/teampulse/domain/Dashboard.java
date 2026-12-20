@@ -24,11 +24,34 @@ public record Dashboard() {
     public record Overview(long projectId, Long teamId, String scopeKey,
                            Map<String, Long> counts, int activeTotal, int doneCount, int cancelledCount,
                            java.math.BigDecimal completionRate, LocalDateTime evaluatedAt,
-                           boolean refreshed, List<String> dataHints) {}
+                           boolean refreshed, List<String> dataHints,
+                           List<AttentionItem> overdue, List<AttentionItem> blocked,
+                           List<AttentionItem> paused) {
+
+        public Overview(long projectId, Long teamId, String scopeKey,
+                        Map<String, Long> counts, int activeTotal, int doneCount, int cancelledCount,
+                        java.math.BigDecimal completionRate, LocalDateTime evaluatedAt,
+                        boolean refreshed, List<String> dataHints) {
+            this(projectId, teamId, scopeKey, counts, activeTotal, doneCount, cancelledCount,
+                    completionRate, evaluatedAt, refreshed, dataHints, List.of(), List.of(), List.of());
+        }
+    }
+
+    /** 看板定位项：逾期 / 依赖阻塞 / 暂停，同范围同时点。 */
+    public record AttentionItem(long taskId, String name, TaskStatus status, Long ownerId, String ownerName,
+                                Long teamId, String teamName, java.time.LocalDate dueDate,
+                                String kind, String reason) {}
 
     /** 下钻明细条目。 */
     public record DetailItem(long taskId, String name, TaskStatus status, Long ownerId, String ownerName,
                              Long teamId, String teamName, java.time.LocalDate dueDate, Integer plannedDays) {}
 
-    public record DetailPage(List<DetailItem> items, boolean hasMore, long total, int pageNum, int pageSize) {}
+    /** 下钻明细页。stale 表示原总览已失效，counts 为同步刷新后的汇总。 */
+    public record DetailPage(List<DetailItem> items, boolean hasMore, long total, int pageNum, int pageSize,
+                             boolean stale, Map<String, Long> counts, LocalDateTime evaluatedAt) {
+
+        public DetailPage(List<DetailItem> items, boolean hasMore, long total, int pageNum, int pageSize) {
+            this(items, hasMore, total, pageNum, pageSize, false, Map.of(), null);
+        }
+    }
 }

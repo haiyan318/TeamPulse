@@ -36,16 +36,18 @@ public class ContributionService {
     private final MembershipRepository memberships;
     private final PeerReviewRepository reviews;
     private final ResultRepository results;
+    private final ReportRegistry reports;
     private final JsonMapper mapper;
 
     public ContributionService(ProjectService projectService, ContributionRepository repo,
                                MembershipRepository memberships, PeerReviewRepository reviews,
-                               ResultRepository results, JsonMapper mapper) {
+                               ResultRepository results, ReportRegistry reports, JsonMapper mapper) {
         this.projectService = projectService;
         this.repo = repo;
         this.memberships = memberships;
         this.reviews = reviews;
         this.results = results;
+        this.reports = reports;
         this.mapper = mapper;
     }
 
@@ -75,7 +77,8 @@ public class ContributionService {
         LocalDateTime cutoff = parse(input.dataCutoff(), "数据截止时间");
         check(!cutoff.isBefore(cycle.startAt()), "数据截止时间不得早于周期开始");
 
-        String params = input.paramsJson() == null || input.paramsJson().isBlank() ? "{}" : input.paramsJson();
+        // D17：规则参数必须是合法 JSON 对象，非法参数不得生效。
+        String params = normalizeParams(input.paramsJson());
         long versionNo = repo.nextRuleVersion(projectId);
         LocalDateTime now = now();
         Contribution.RuleVersion rule = new Contribution.RuleVersion(0, projectId, input.cycleId(), versionNo,
@@ -88,7 +91,8 @@ public class ContributionService {
     @Transactional
     public Contribution.RuleVersion activateRule(AccountProfile actor, long projectId, long ruleId) {
         projectService.lockOwnedProject(actor, projectId);
-        if (!repo.activateRule(projectId, ruleId)) throw conflict();
+        // D04：同一范围同一时点最多一套有效规则，旧版原子失效并保留历史。
+        if (!repo.activateRule(projectId, ruleId, now())) throw conflict();
         return repo.rule(projectId, ruleId).orElseThrow();
     }
 
@@ -104,7 +108,7 @@ public class ContributionService {
         var agg = repo.peerAggregate(cycleId, targetMember, cycle.indicators().size());
         boolean sufficient = agg.validCount() >= cycle.minValidReviews();
         return new Contribution.PeerFact(agg.validCount(), cycle.minValidReviews(), sufficient,
-                agg.averages(), agg.reviewerMeans(), true);
+                agg.averages(), agg.reviewerMeans(), agg.integral());
     }
 
     /** 冻结评分输入：读取截至 dataCutoff 的协作事实，写入只读快照。 */
@@ -117,7 +121,8 @@ public class ContributionService {
         check(rule.cycleId() == input.cycleId(), "规则版本与周期不匹配");
         long target = requireMemberOfProject(projectId, input.memberId());
         LocalDateTime cutoff = input.dataCutoff() == null ? rule.dataCutoff() : parse(input.dataCutoff(), "数据截止时间");
-        String facts = repo.collectFacts(projectId, cycle.id(), target, cycle.startAt(), cutoff, rule.algorithmVersion());
+        String facts = repo.collectFacts(projectId, cycle.id(), target, cycle.startAt(), cutoff, rule);
+        requirePeerCompatible(facts);
         long snapshotId = repo.saveSnapshot(new Contribution.InputSnapshot(0, projectId, cycle.id(), rule.id(), target,
                 cutoff, rule.algorithmVersion(), "S1", facts, now()));
         return repo.snapshot(snapshotId).orElseThrow();
@@ -142,11 +147,24 @@ public class ContributionService {
         // 幂等载荷：规则+周期+成员+截止+规则指纹
         String payload = Hash.sha256(String.join("|", String.valueOf(rule.id()), String.valueOf(cycle.id()),
                 String.valueOf(target), cutoff.toString(), rule.peerPolicyFingerprint()));
+        // D05：同键返回首次成功时的完整响应（不随后续发布/指针变化而改变）。
         var prior = results.receiptPayload(projectId, actor.id(), "CONTRIBUTION_GENERATE", requestKey);
         if (prior.isPresent()) {
             check(prior.get()[0].equals(payload), "相同请求键的载荷不一致，请使用新的请求键");
-            JsonNode cached = mapper.readTree(prior.get()[1]);
-            return cachedGeneration(cached);
+            return generationFromPayload(mapper.readTree(prior.get()[1]));
+        }
+
+        // D05：已有工作指针时换键首算返回已有版本，不新增版本；重新取数须走有基线与理由的修正流程。
+        var scope = results.scope(projectId, cycle.id(), target);
+        if (scope.currentWorkResultId() != null) {
+            var cur = results.result(scope.currentWorkResultId()).orElse(null);
+            if (cur != null && sameInputs(cur, rule.id(), cutoff)) {
+                Contribution.Generation existing = buildGeneration(cur, results.scores(cur.id()),
+                        false, "已有当前工作版，未新增版本；重新取数请走修正流程");
+                results.writeReceipt(projectId, actor.id(), "CONTRIBUTION_GENERATE", requestKey, payload,
+                        mapper.writeValueAsString(generationPayload(existing)), now());
+                return existing;
+            }
         }
 
         // 采集冻结事实并写入不可变快照；相同输入范围复用已冻结快照。
@@ -157,10 +175,11 @@ public class ContributionService {
             snapshotId = existing.get().id();
             factsJson = existing.get().factsJson();
         } else {
-            factsJson = repo.collectFacts(projectId, cycle.id(), target, cycle.startAt(), cutoff, rule.algorithmVersion());
+            factsJson = repo.collectFacts(projectId, cycle.id(), target, cycle.startAt(), cutoff, rule);
             snapshotId = repo.saveSnapshot(new Contribution.InputSnapshot(0, projectId, cycle.id(), rule.id(),
                     target, cutoff, rule.algorithmVersion(), "S1", factsJson, now()));
         }
+        requirePeerCompatible(factsJson);
         Contribution.Facts facts = mapper.readValue(factsJson, new TypeReference<Contribution.Facts>() {});
 
         ContributionCalculator.Outcome outcome = ContributionCalculator.calculate(facts, rule.weights());
@@ -179,43 +198,38 @@ public class ContributionService {
         long resultId = results.saveResult(result, scores, actor.id());
         results.updateWorkPointer(projectId, cycle.id(), target, resultId);
 
-        Contribution.Generation gen = new Contribution.Generation(
-                new Contribution.Result(resultId, projectId, cycle.id(), target, version, snapshotId, status,
-                        outcome.refScore(), outcome.displayScore(), outcome.reasonCode(), result.createdAt()),
-                scores, outcome.publishable(), outcome.reasonCode());
-        Map<String, Object> responseBody = new LinkedHashMap<>();
-        responseBody.put("resultId", resultId);
-        responseBody.put("versionNo", version);
-        responseBody.put("status", status.name());
-        responseBody.put("refScore", outcome.refScore() == null ? null : outcome.refScore().toPlainString());
-        responseBody.put("displayScore", outcome.displayScore() == null ? null : outcome.displayScore().toPlainString());
-        responseBody.put("publishable", outcome.publishable());
-        responseBody.put("reasonCode", outcome.reasonCode());
-        String response = mapper.writeValueAsString(responseBody);
-        results.writeReceipt(projectId, actor.id(), "CONTRIBUTION_GENERATE", requestKey, payload, response, now());
+        Contribution.Result saved = new Contribution.Result(resultId, projectId, cycle.id(), target, version,
+                snapshotId, status, outcome.refScore(), outcome.displayScore(), outcome.reasonCode(),
+                result.createdAt());
+        Contribution.Generation gen = buildGeneration(saved, scores, outcome.publishable(), outcome.reasonCode());
+        results.writeReceipt(projectId, actor.id(), "CONTRIBUTION_GENERATE", requestKey, payload,
+                mapper.writeValueAsString(generationPayload(gen)), now());
         return gen;
     }
 
-    /** 复核：教师查看指定版本或当前工作版明细与工作指针。 */
+    /** 复核：教师查看指定版本或当前工作版明细，并同时返回当前工作指针（D18）。 */
     public Contribution.Generation review(AccountProfile actor, long projectId, long cycleId,
                                           long memberId, Long resultId) {
         projectService.detail(actor, projectId);
         long target = requireMemberOfProject(projectId, memberId);
+        var scope = results.scope(projectId, cycleId, target);
+        Contribution.CurrentWork current = currentWork(scope.currentWorkResultId());
         Contribution.Result r;
         if (resultId != null) {
             r = results.result(resultId).orElseThrow(CollaborationException::denied);
             check(r.projectId() == projectId && r.cycleId() == cycleId && r.memberId() == target,
                     "指定版本不属于该范围");
         } else {
-            var scope = results.scope(projectId, cycleId, target);
             if (scope.currentWorkResultId() == null) {
-                return new Contribution.Generation(null, List.of(), false, "尚未生成当前工作版");
+                return new Contribution.Generation(null, List.of(), false, "尚未生成当前工作版", null);
             }
             r = results.result(scope.currentWorkResultId()).orElseThrow();
         }
         List<Contribution.IndicatorScore> scores = results.scores(r.id());
-        boolean publishable = r.status() == Contribution.ResultStatus.DRAFT;
-        return new Contribution.Generation(r, scores, publishable, r.reasonCode());
+        // D18：旧版不得呈现为可发布目标，只有当前工作版且为 DRAFT 才可发布。
+        boolean isCurrent = scope.currentWorkResultId() != null && scope.currentWorkResultId() == r.id();
+        boolean publishable = isCurrent && r.status() == Contribution.ResultStatus.DRAFT;
+        return new Contribution.Generation(r, scores, publishable, r.reasonCode(), current);
     }
 
     /** 独立发布：仅当前 DRAFT 且为当前工作版、满足门槛可发布；并发只成功一次。 */
@@ -239,25 +253,27 @@ public class ContributionService {
             long target = requireMemberOfProject(projectId, memberId);
             check(r.memberId() == target, "结果不属于当前所选成员，请重新复核后再发布");
         }
+
+        String payload = Hash.sha256(String.join("|", String.valueOf(resultId), String.valueOf(cycleId)));
+        // D06：复验授权后先查回执，重放原发布编号与时间；不得先因状态已变更而返回 409。
+        var prior = results.receiptPayload(projectId, actor.id(), "CONTRIBUTION_PUBLISH", key);
+        if (prior.isPresent()) {
+            check(prior.get()[0].equals(payload), "相同请求键的载荷不一致，请使用新的请求键");
+            return publicationFromPayload(mapper.readTree(prior.get()[1]));
+        }
+
         // DATA_INSUFFICIENT 结果不会进入 DRAFT，故状态为 DRAFT 即已通过门槛。
         if (r.status() != Contribution.ResultStatus.DRAFT) throw conflict();
         check(results.isCurrentWork(projectId, cycleId, r.memberId(), resultId), "不是当前工作版，请刷新后重试");
 
-        String payload = Hash.sha256(String.join("|", String.valueOf(resultId), String.valueOf(cycleId)));
-        var prior = results.receiptPayload(projectId, actor.id(), "CONTRIBUTION_PUBLISH", key);
-        if (prior.isPresent()) {
-            check(prior.get()[0].equals(payload), "相同请求键的载荷不一致，请使用新的请求键");
-            long publishedId = Long.parseLong(mapper.readTree(prior.get()[1]).get("resultId").asString());
-            return results.publication(publishedId).orElseThrow(CollaborationException::denied);
-        }
         LocalDateTime at = now();
         if (!results.publish(resultId, projectId, cycleId, r.memberId(), actor.id(), at)) {
             throw conflict();
         }
         results.markPublished(resultId);
         Contribution.Publication pub = results.publication(resultId).orElseThrow();
-        String response = mapper.writeValueAsString(Map.of("resultId", String.valueOf(resultId)));
-        results.writeReceipt(projectId, actor.id(), "CONTRIBUTION_PUBLISH", key, payload, response, at);
+        results.writeReceipt(projectId, actor.id(), "CONTRIBUTION_PUBLISH", key, payload,
+                mapper.writeValueAsString(publicationPayload(pub)), at);
         return pub;
     }
 
@@ -273,26 +289,81 @@ public class ContributionService {
         }
         final Long scopeTeam = teamId;
         List<Contribution.Result> published = results.publishedResults(projectId, cycleId, scopeTeam);
-        // 分母：范围内有效成员数（按成员关系 ID）。
         var teams = scopeTeam == null ? memberships.teams(projectId, null, 0, 1000)
                 : memberships.teams(projectId, null, 0, 1000).stream().filter(t -> t.id() == scopeTeam).toList();
-        int denominator = (int) teams.stream().flatMap(t -> t.members().stream())
-                .filter(m -> m.active()).count();
-        List<Contribution.PublicationEntry> entries = new ArrayList<>();
-        // 同一成员可能存在多个已发布版本（复核/申诉后重发），集合视图只取最新版本。
-        Map<Long, Contribution.Result> latestByMember = new LinkedHashMap<>();
+        // 分母：范围内有效成员（按成员关系 ID，升序）。
+        List<Long> denominatorMembers = teams.stream().flatMap(t -> t.members().stream())
+                .filter(Membership::active).map(Membership::id).sorted().toList();
+        int denominator = denominatorMembers.size();
+
+        // D19：取最新已提交发布记录，按精确 publishedAt、resultId 稳定判序（不按版本号）。
+        Map<Long, Contribution.Publication> latestByMember = new LinkedHashMap<>();
         for (Contribution.Result r : published) {
-            latestByMember.merge(r.memberId(), r, (a, b) -> b.versionNo() >= a.versionNo() ? b : a);
+            var pub = results.publication(r.id()).orElse(null);
+            if (pub == null) continue;
+            latestByMember.merge(r.memberId(), pub, (a, b) -> isLater(b, a) ? b : a);
         }
-        for (Contribution.Result r : latestByMember.values()) {
-            var pub = results.publication(r.id());
+        List<Contribution.PublicationEntry> entries = new ArrayList<>();
+        for (var e : latestByMember.entrySet()) {
+            var r = results.result(e.getValue().resultId()).orElseThrow();
             entries.add(new Contribution.PublicationEntry(r.memberId(), r.id(), r.versionNo(),
-                    r.displayScore(), pub.map(Contribution.Publication::publishedAt).orElse(null)));
+                    r.displayScore(), e.getValue().publishedAt()));
         }
         entries.sort(Comparator.comparingLong(Contribution.PublicationEntry::memberId));
+
+        // D07：标识纳入有序分母成员及发布版本；分母变化必须改变标识。
         String setId = Hash.sha256(String.join("|", String.valueOf(projectId), String.valueOf(cycleId),
-                String.valueOf(scopeTeam), entries.stream().map(e -> e.resultId() + ":" + e.versionNo()).collect(java.util.stream.Collectors.joining(","))));
-        return new Contribution.PublicationSet(setId, projectId, scopeTeam, cycleId, denominator, entries, now().toString());
+                String.valueOf(scopeTeam),
+                denominatorMembers.stream().map(String::valueOf).collect(java.util.stream.Collectors.joining(",")),
+                entries.stream().map(e -> e.resultId() + ":" + e.versionNo())
+                        .collect(java.util.stream.Collectors.joining(","))));
+
+        // D07：覆盖率与教师当前工作状态计数。分母 0 时覆盖率为空；正分母空发布为 0。
+        BigDecimal coverage = denominator == 0 ? null
+                : BigDecimal.valueOf(entries.size()).divide(BigDecimal.valueOf(denominator), 4, RoundingMode.HALF_UP);
+        Map<String, Integer> statistics = new LinkedHashMap<>();
+        statistics.put("DENOMINATOR", denominator);
+        statistics.put("PUBLISHED_MEMBERS", entries.size());
+        for (Contribution.ResultStatus s : Contribution.ResultStatus.values()) statistics.put(s.name(), 0);
+        for (Long mid : denominatorMembers) {
+            var scope = results.scope(projectId, cycleId, mid);
+            if (scope.currentWorkResultId() == null) continue;
+            var cur = results.result(scope.currentWorkResultId()).orElse(null);
+            if (cur == null) continue;
+            statistics.merge(cur.status().name(), 1, Integer::sum);
+        }
+        return new Contribution.PublicationSet(setId, projectId, scopeTeam, cycleId, denominator, entries,
+                now().toString(), coverage, statistics);
+    }
+
+    /** D20：受控报告取数，返回固定引用（FIXED 重读入口）。 */
+    @Transactional
+    public Contribution.FixedReference createReport(AccountProfile actor, long projectId, long cycleId, Long teamId) {
+        var set = publicationSet(actor, projectId, cycleId, teamId);
+        List<Long> denominatorMembers = denominatorMembers(projectId, set.teamId());
+        var rule = repo.rules(projectId).stream()
+                .filter(r -> r.cycleId() == cycleId && r.isActive())
+                .max(Comparator.comparingLong(Contribution.RuleVersion::versionNo))
+                .orElse(null);
+        Contribution.PublicationEntry head = set.entries().isEmpty() ? null : set.entries().get(0);
+        var ref = new Contribution.FixedReference(UUID.randomUUID().toString(), "FIXED", projectId,
+                set.teamId(), cycleId, set.denominator(), denominatorMembers,
+                head == null ? 0 : head.resultId(), head == null ? 0 : head.versionNo(),
+                rule == null ? 0 : rule.id(), rule == null ? null : rule.algorithmVersion(),
+                rule == null ? Map.of() : rule.weights(), rule == null ? "{}" : rule.paramsJson(),
+                set.publicationSetId(), now().toString());
+        reports.save(ref, set.entries());
+        return ref;
+    }
+
+    /** D20：按 reportId 做 FIXED 重读，验证原范围、分母、版本、配置并重新授权。 */
+    public Contribution.FixedReport readReport(AccountProfile actor, long projectId, String reportId) {
+        projectService.detail(actor, projectId);
+        var stored = reports.find(reportId).orElseThrow(CollaborationException::denied);
+        check(stored.reference().projectId() == projectId, "报告不属于该项目");
+        // 重新授权：读取时再次校验当前账号对该项目可见。
+        projectService.detail(actor, projectId);
+        return new Contribution.FixedReport(stored.reference(), stored.entries(), true, now().toString());
     }
 
     /** 成员本人已发布结果查询。 */
@@ -300,22 +371,180 @@ public class ContributionService {
         var ownTeams = memberships.teams(projectId, actor.id(), 0, 100);
         long memberId = ownTeams.stream().flatMap(t -> t.members().stream())
                 .filter(m -> m.accountId() == actor.id()).findFirst().orElseThrow(CollaborationException::denied).id();
+        // D19：按最新已提交发布记录判序，而非版本号。
         return results.resultsFor(projectId, cycleId, memberId).stream()
                 .filter(r -> r.status() == Contribution.ResultStatus.PUBLISHED)
-                .max(Comparator.comparingLong(Contribution.Result::versionNo))
-                .map(r -> new Contribution.MyResult(r.id(), cycleId, r.versionNo(), r.displayScore(),
-                        results.publication(r.id()).map(Contribution.Publication::publishedAt).orElse(null),
-                        results.scores(r.id())));
-    }
-
-    private Contribution.Generation cachedGeneration(JsonNode cached) {
-        long resultId = cached.get("resultId").asLong();
-        Contribution.Result r = results.result(resultId).orElseThrow(CollaborationException::denied);
-        return new Contribution.Generation(r, results.scores(resultId),
-                cached.get("publishable").asBoolean(), cached.get("reasonCode").asString());
+                .map(r -> Map.entry(r, results.publication(r.id()).orElse(null)))
+                .filter(e -> e.getValue() != null)
+                .max((a, b) -> isLater(b.getValue(), a.getValue()) ? -1 : 1)
+                .map(e -> new Contribution.MyResult(e.getKey().id(), cycleId, e.getKey().versionNo(),
+                        e.getKey().displayScore(), e.getValue().publishedAt(), results.scores(e.getKey().id())));
     }
 
     // ==================== 内部工具 ====================
+
+    private List<Long> denominatorMembers(long projectId, Long teamId) {
+        var teams = teamId == null ? memberships.teams(projectId, null, 0, 1000)
+                : memberships.teams(projectId, null, 0, 1000).stream().filter(t -> t.id() == teamId).toList();
+        return teams.stream().flatMap(t -> t.members().stream())
+                .filter(Membership::active).map(Membership::id).sorted().toList();
+    }
+
+    private static boolean isLater(Contribution.Publication candidate, Contribution.Publication current) {
+        if (candidate.publishedAt() == null) return false;
+        if (current.publishedAt() == null) return true;
+        int c = candidate.publishedAt().compareTo(current.publishedAt());
+        return c > 0 || (c == 0 && candidate.resultId() > current.resultId());
+    }
+
+    private Contribution.CurrentWork currentWork(Long resultId) {
+        if (resultId == null) return null;
+        var r = results.result(resultId).orElse(null);
+        if (r == null) return null;
+        return new Contribution.CurrentWork(r.id(), r.versionNo(), r.status(),
+                r.status() == Contribution.ResultStatus.DRAFT);
+    }
+
+    private Contribution.Generation buildGeneration(Contribution.Result r, List<Contribution.IndicatorScore> scores,
+                                                   boolean publishable, String hint) {
+        var scope = results.scope(r.projectId(), r.cycleId(), r.memberId());
+        return new Contribution.Generation(r, scores, publishable, hint, currentWork(scope.currentWorkResultId()));
+    }
+
+    private boolean sameInputs(Contribution.Result r, long ruleId, LocalDateTime cutoff) {
+        var snap = repo.snapshot(r.inputSnapshotId()).orElse(null);
+        return snap != null && snap.ruleVersionId() == ruleId && Objects.equals(snap.dataCutoff(), cutoff);
+    }
+
+    private void requirePeerCompatible(String factsJson) {
+        try {
+            JsonNode root = mapper.readTree(factsJson);
+            JsonNode peer = root.get("peer");
+            if (peer != null && peer.has("compatible") && !peer.get("compatible").asBoolean()) {
+                throw new CollaborationException(CollaborationException.Code.INVALID_INPUT,
+                        "PEER_POLICY_INCOMPATIBLE：互评原始分含小数或量表与 P4_V1 整数策略不兼容");
+            }
+        } catch (CollaborationException e) {
+            throw e;
+        } catch (Exception ignored) {
+            // 快照结构异常交由后续解析暴露
+        }
+    }
+
+    private String normalizeParams(String paramsJson) {
+        String params = paramsJson == null || paramsJson.isBlank() ? "{}" : paramsJson.strip();
+        try {
+            JsonNode node = mapper.readTree(params);
+            check(node != null && node.isObject(), "规则参数必须是 JSON 对象");
+        } catch (CollaborationException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new CollaborationException(CollaborationException.Code.INVALID_INPUT,
+                    "规则参数不是合法 JSON：" + params);
+        }
+        return params;
+    }
+
+    private Map<String, Object> generationPayload(Contribution.Generation gen) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        var r = gen.result();
+        if (r != null) {
+            Map<String, Object> res = new LinkedHashMap<>();
+            res.put("id", r.id());
+            res.put("projectId", r.projectId());
+            res.put("cycleId", r.cycleId());
+            res.put("memberId", r.memberId());
+            res.put("versionNo", r.versionNo());
+            res.put("inputSnapshotId", r.inputSnapshotId());
+            res.put("status", r.status().name());
+            res.put("refScore", r.refScore() == null ? null : r.refScore().toPlainString());
+            res.put("displayScore", r.displayScore() == null ? null : r.displayScore().toPlainString());
+            res.put("reasonCode", r.reasonCode());
+            res.put("createdAt", String.valueOf(r.createdAt()));
+            body.put("result", res);
+        } else {
+            body.put("result", null);
+        }
+        List<Map<String, Object>> scores = new ArrayList<>();
+        for (Contribution.IndicatorScore s : gen.scores()) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("indicatorCode", s.indicatorCode());
+            m.put("rawValue", s.rawValue() == null ? null : s.rawValue().toPlainString());
+            m.put("score", s.score() == null ? null : s.score().toPlainString());
+            m.put("weight", s.weight() == null ? null : s.weight().toPlainString());
+            m.put("state", s.state().name());
+            m.put("reason", s.reason());
+            m.put("numerator", s.numerator());
+            m.put("denominator", s.denominator());
+            scores.add(m);
+        }
+        body.put("scores", scores);
+        body.put("publishable", gen.publishable());
+        body.put("hint", gen.hint());
+        var cw = gen.currentWork();
+        if (cw == null) {
+            body.put("currentWork", null);
+        } else {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("resultId", cw.resultId());
+            m.put("versionNo", cw.versionNo());
+            m.put("status", cw.status() == null ? null : cw.status().name());
+            m.put("publishable", cw.publishable());
+            body.put("currentWork", m);
+        }
+        return body;
+    }
+
+    private Contribution.Generation generationFromPayload(JsonNode node) {
+        JsonNode res = node.get("result");
+        Contribution.Result r = null;
+        if (res != null && !res.isNull()) {
+            r = new Contribution.Result(res.get("id").asLong(), res.get("projectId").asLong(),
+                    res.get("cycleId").asLong(), res.get("memberId").asLong(), res.get("versionNo").asLong(),
+                    res.get("inputSnapshotId").asLong(),
+                    Contribution.ResultStatus.valueOf(res.get("status").asString()),
+                    decimalOrNull(res.get("refScore")), decimalOrNull(res.get("displayScore")),
+                    res.hasNonNull("reasonCode") ? res.get("reasonCode").asString() : null,
+                    LocalDateTime.parse(res.get("createdAt").asString()));
+        }
+        List<Contribution.IndicatorScore> scores = new ArrayList<>();
+        for (JsonNode s : node.get("scores")) {
+            scores.add(new Contribution.IndicatorScore(s.get("indicatorCode").asString(),
+                    decimalOrNull(s.get("rawValue")), decimalOrNull(s.get("score")), decimalOrNull(s.get("weight")),
+                    Contribution.ScoreState.valueOf(s.get("state").asString()),
+                    s.get("reason").asString(), s.get("numerator").asString(), s.get("denominator").asString()));
+        }
+        JsonNode cw = node.get("currentWork");
+        Contribution.CurrentWork current = null;
+        if (cw != null && !cw.isNull()) {
+            current = new Contribution.CurrentWork(cw.get("resultId").asLong(), cw.get("versionNo").asLong(),
+                    Contribution.ResultStatus.valueOf(cw.get("status").asString()),
+                    cw.get("publishable").asBoolean());
+        }
+        return new Contribution.Generation(r, scores, node.get("publishable").asBoolean(),
+                node.get("hint").asString(), current);
+    }
+
+    private Map<String, Object> publicationPayload(Contribution.Publication pub) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("resultId", pub.resultId());
+        m.put("projectId", pub.projectId());
+        m.put("cycleId", pub.cycleId());
+        m.put("memberId", pub.memberId());
+        m.put("publisherId", pub.publisherId());
+        m.put("publishedAt", String.valueOf(pub.publishedAt()));
+        return m;
+    }
+
+    private Contribution.Publication publicationFromPayload(JsonNode node) {
+        return new Contribution.Publication(node.get("resultId").asLong(), node.get("projectId").asLong(),
+                node.get("cycleId").asLong(), node.get("memberId").asLong(), node.get("publisherId").asLong(),
+                LocalDateTime.parse(node.get("publishedAt").asString()));
+    }
+
+    private static BigDecimal decimalOrNull(JsonNode node) {
+        return node == null || node.isNull() ? null : new BigDecimal(node.asString());
+    }
 
     private Map<String, BigDecimal> normalizeWeights(Map<String, BigDecimal> weights) {
         check(weights != null && weights.size() == Contribution.INDICATORS.size(), "必须配置全部六项指标权重");

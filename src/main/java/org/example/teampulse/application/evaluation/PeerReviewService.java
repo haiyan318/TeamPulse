@@ -112,29 +112,50 @@ public class PeerReviewService {
 
         String requestKey = required(input.requestKey(), 80, "请求键");
         String payload = payloadHash(cycle.id(), pair.reviewer().id(), pair.reviewee().id(), input.scores(), input.comment());
-        // 幂等：同键同载荷返回原提交
+        // 幂等：同键同载荷返回原提交；同键异载荷按设计返回 REQUEST_KEY_CONFLICT（D11）。
         var prior = reviews.receipt(cycle.id(), pair.reviewer().id(), requestKey);
+        var existingOpt = reviews.findSubmission(cycle.id(), pair.reviewer().id(), pair.reviewee().id());
         if (prior.isPresent()) {
-            var existing = reviews.findSubmission(cycle.id(), pair.reviewer().id(), pair.reviewee().id())
-                    .orElseThrow(CollaborationException::denied);
-            check(existing.payloadHash().equals(payload), "相同请求键的载荷不一致，请使用新的请求键");
+            var existing = existingOpt.orElseThrow(CollaborationException::denied);
+            if (!existing.payloadHash().equals(payload)) throw requestKeyConflict();
             return new PeerReview.Receipt(existing.id(), cycle.id(), "SUBMITTED", existing.submittedAt());
+        }
+        // D11/D12：并发或响应丢失后重试——已有提交且内容一致时回放原提交号与时间，
+        // 不再受窗口是否已关闭影响；内容不一致按重复评价拒绝。
+        if (existingOpt.isPresent()) {
+            var existing = existingOpt.get();
+            if (existing.payloadHash().equals(payload)) {
+                return new PeerReview.Receipt(existing.id(), cycle.id(), "SUBMITTED", existing.submittedAt());
+            }
+            check(false, "你已经评价过该成员");
         }
 
         LocalDateTime now = now();
         check(cycle.isOpen(now), "互评窗口未开放或已结束");
-        // 重复评价：同一评价者对被评者最多一条有效提交
-        check(reviews.findSubmission(cycle.id(), pair.reviewer().id(), pair.reviewee().id()).isEmpty(),
-                "你已经评价过该成员");
 
         Map<String, BigDecimal> scores = validateScores(cycle, input.scores());
         String comment = optional(input.comment(), 2000, "评语");
-        long id = reviews.insertSubmission(cycle.id(), projectId, pair.reviewer().id(), pair.reviewee().id(),
-                comment, requestKey, payload, now, scores);
+        long id;
+        try {
+            id = reviews.insertSubmission(cycle.id(), projectId, pair.reviewer().id(), pair.reviewee().id(),
+                    comment, requestKey, payload, now, scores);
+        } catch (org.springframework.dao.DuplicateKeyException e) {
+            // D11：并发同键同载荷必须全部返回相同提交号，仍只有一份提交、一份回执。
+            var existing = reviews.findSubmission(cycle.id(), pair.reviewer().id(), pair.reviewee().id())
+                    .orElseThrow(CollaborationException::conflict);
+            if (!existing.payloadHash().equals(payload)) throw requestKeyConflict();
+            return new PeerReview.Receipt(existing.id(), cycle.id(), "SUBMITTED", existing.submittedAt());
+        }
         String response = mapper.writeValueAsString(Map.of("submissionId", id, "cycleId", cycle.id(), "status", "SUBMITTED"));
         reviews.writeReceipt(projectId, actor.id(), "PEER_REVIEW_SUBMIT", requestKey, payload, response, now);
         projects.recordChange(actor.id(), "PEER_REVIEW_SUBMITTED", id, "cycle=" + cycle.id() + ", reviewee=" + pair.reviewee().id());
         return new PeerReview.Receipt(id, cycle.id(), "SUBMITTED", now);
+    }
+
+    /** D11：同键异载荷按设计返回 REQUEST_KEY_CONFLICT。 */
+    private CollaborationException requestKeyConflict() {
+        return new CollaborationException(Code.INVALID_INPUT, "REQUEST_KEY_CONFLICT",
+                "相同请求键的载荷不一致，请使用新的请求键", null);
     }
 
     private record MemberPair(Membership reviewer, Membership reviewee) {}

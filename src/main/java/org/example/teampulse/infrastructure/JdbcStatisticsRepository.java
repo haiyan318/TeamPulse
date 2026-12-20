@@ -139,4 +139,50 @@ class JdbcStatisticsRepository implements StatisticsRepository {
         if (status != null) { sql.append(" AND status=?"); params.add(status.name()); }
         return jdbc.queryForObject(sql.toString(), Long.class, params.toArray());
     }
+
+    @Override
+    public List<Dashboard.AttentionItem> attention(long projectId, Long teamId, boolean crossTeam,
+                                                   String kind, LocalDateTime at) {
+        StringBuilder sql = new StringBuilder("""
+                SELECT t.id, t.name, t.status, t.owner_id, u.username AS owner_name, t.team_id,
+                       tm.name AS team_name, t.due_date
+                FROM task t
+                JOIN membership m ON m.team_id=t.team_id AND m.id=t.owner_id
+                JOIN user_account u ON u.id=m.account_id
+                JOIN team tm ON tm.id=t.team_id
+                WHERE t.project_id=?
+                """);
+        List<Object> params = new ArrayList<>();
+        params.add(projectId);
+        if (teamId != null) { sql.append(" AND t.team_id=?"); params.add(teamId); }
+        switch (kind) {
+            case "OVERDUE" -> {
+                sql.append(" AND t.status NOT IN ('DONE','CANCELLED') AND t.due_date < ?");
+                params.add(java.sql.Date.valueOf(at.toLocalDate()));
+            }
+            case "BLOCKED" -> sql.append("""
+                     AND t.status NOT IN ('DONE','CANCELLED')
+                     AND EXISTS (SELECT 1 FROM task_dependency d JOIN task p ON p.id=d.pre_task_id
+                                 WHERE d.project_id=t.project_id AND d.task_id=t.id
+                                   AND p.status NOT IN ('DONE','CANCELLED'))
+                    """);
+            case "PAUSED" -> sql.append(" AND t.status='PAUSED'");
+            default -> throw new IllegalArgumentException("未知看板定位类别：" + kind);
+        }
+        sql.append(" ORDER BY t.due_date, t.id");
+        return jdbc.query(sql.toString(), (rs, i) -> new Dashboard.AttentionItem(
+                rs.getLong("id"), rs.getString("name"), TaskStatus.valueOf(rs.getString("status")),
+                rs.getLong("owner_id"), rs.getString("owner_name"), rs.getLong("team_id"),
+                rs.getString("team_name"), rs.getObject("due_date", java.time.LocalDate.class),
+                kind, reasonOf(kind)), params.toArray());
+    }
+
+    private static String reasonOf(String kind) {
+        return switch (kind) {
+            case "OVERDUE" -> "已逾期且未完成";
+            case "BLOCKED" -> "前置任务尚未完成";
+            case "PAUSED" -> "任务已暂停";
+            default -> "";
+        };
+    }
 }

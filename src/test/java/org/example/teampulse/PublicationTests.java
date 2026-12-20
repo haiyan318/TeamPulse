@@ -140,6 +140,14 @@ class PublicationTests {
         for (int i = 0; i < 4; i++) {
             jdbc.update("INSERT INTO peer_review(submission_id,indicator_code,score) VALUES (?,?,?)", sub, dims[i], scores[i]);
         }
+        // D02：既有任务必须有周期起点生效的计划基线，缺基线时不得退回任务日期。
+        long plan = insertReturningId(
+                "INSERT INTO schedule_plan_version(project_id,version_no,effective_at,created_by) VALUES (?,1,'2026-10-01 00:00:00',?)",
+                c.pid(), teacher.id());
+        jdbc.update("""
+                INSERT INTO schedule_plan_item(plan_version_id,project_id,task_id,planned_start_date,planned_due_date,planned_days,est_hours_snapshot)
+                SELECT ?,project_id,id,'2026-10-01','2026-10-10',6,4 FROM task WHERE project_id=?
+                """, plan, c.pid());
     }
 
     @Test

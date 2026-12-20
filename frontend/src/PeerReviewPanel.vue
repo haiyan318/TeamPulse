@@ -58,9 +58,15 @@ function toLocalInput(dt: string): string {
 
 async function fetchAll() {
   cycles.value = await request<Cycle[]>('/projects/' + props.projectId + '/peer-reviews/cycles')
-  const rows = await request<{ items: Team[], hasMore: boolean }>(
-    '/projects/' + props.projectId + '/teams?pageNum=1&pageSize=50')
-  teams.value = rows.items
+  // 覆盖分页取回全部小组，避免新增小组后原组不可选。
+  const items: Team[] = []
+  for (let pageNum = 1; pageNum <= 40; pageNum++) {
+    const rows = await request<{ items: Team[], hasMore: boolean }>(
+      '/projects/' + props.projectId + '/teams?pageNum=' + pageNum + '&pageSize=50')
+    items.push(...rows.items)
+    if (!rows.hasMore || rows.items.length === 0) break
+  }
+  teams.value = items
   if (!selectedCycle.value && cycles.value.length) selectCycle(cycles.value[0])
 }
 
@@ -75,6 +81,8 @@ function selectCycle(c: Cycle) {
   const mine = teams.value.find(t => t.members.some(m => m.accountId === props.accountId && m.active))
   submitForm.value.teamId = mine?.id || 0
   submitForm.value.revieweeId = 0
+  pendingKey.value = ''
+  pendingSignature.value = ''
 }
 
 function createCycle() {
@@ -100,18 +108,37 @@ function openCycle(c: Cycle) {
   })
 }
 
+// D12：未确认成功且内容不变时保留请求键，重试后显示原成功结果。
+const pendingKey = ref('')
+const pendingSignature = ref('')
+const lastReceipt = ref<{ submissionId: number, cycleId: number, status: string, submittedAt: string } | null>(null)
+
 function submit() {
   const c = cycles.value.find(x => x.id === selectedCycle.value)
   if (!c) return
+  const scores = c.indicators.map(code => ({ indicatorCode: code, score: Number(submitForm.value.scores[code]) }))
+  const signature = JSON.stringify({
+    cycleId: c.id, teamId: submitForm.value.teamId, revieweeId: submitForm.value.revieweeId,
+    comment: submitForm.value.comment, scores
+  })
+  if (pendingSignature.value !== signature || !pendingKey.value) {
+    pendingSignature.value = signature
+    pendingKey.value = crypto.randomUUID()
+  }
+  const requestKey = pendingKey.value
   void run(async () => {
-    const scores = c.indicators.map(code => ({ indicatorCode: code, score: Number(submitForm.value.scores[code]) }))
-    await request('/projects/' + props.projectId + '/peer-reviews/submit', 'POST', {
-      cycleId: c.id, teamId: submitForm.value.teamId, revieweeId: submitForm.value.revieweeId,
-      comment: submitForm.value.comment,
-      requestKey: crypto.randomUUID(),
-      scores
-    })
-    notice.value = '互评已提交'
+    const receipt = await request<{ submissionId: number, cycleId: number, status: string, submittedAt: string }>(
+      '/projects/' + props.projectId + '/peer-reviews/submit', 'POST', {
+        cycleId: c.id, teamId: submitForm.value.teamId, revieweeId: submitForm.value.revieweeId,
+        comment: submitForm.value.comment,
+        requestKey,
+        scores
+      })
+    lastReceipt.value = receipt
+    notice.value = '互评已提交 · 提交号 ' + receipt.submissionId + ' · ' + receipt.submittedAt
+    // 成功后清空待重试键；失败时保留，便于原样重试拿到原回执。
+    pendingKey.value = ''
+    pendingSignature.value = ''
     submitForm.value.comment = ''
     submitForm.value.revieweeId = 0
     submitForm.value.scores = {}
@@ -208,6 +235,10 @@ onUnmounted(() => dialog.value?.close())
         </label>
         <label>评语<textarea v-model.trim="submitForm.comment" maxlength="2000" rows="3"></textarea></label>
         <button class="primary" :disabled="busy">提交互评</button>
+        <p v-if="lastReceipt" class="notice">
+          最近一次成功回执：提交号 {{ lastReceipt.submissionId }} · {{ lastReceipt.status }} · {{ lastReceipt.submittedAt }}
+        </p>
+        <p v-if="pendingKey" class="notice">上次提交未确认成功，重试将沿用原请求键以取回原回执。</p>
       </form>
       <p v-else class="notice">该周期未开放或已结束，提交入口不可用。</p>
     </template>

@@ -82,4 +82,19 @@ public class ContributionController {
             @RequestParam(required = false) Long teamId) {
         return ApiResponse.of("OK", "已发布集合", service.publicationSet(actor, projectId, cycleId, teamId));
     }
+
+    /** D20：受控报告取数，返回 fixedReference。 */
+    @PostMapping("/reports")
+    public ApiResponse<Contribution.FixedReference> createReport(@AuthenticationPrincipal AccountProfile actor,
+            @PathVariable long projectId, @RequestParam long cycleId,
+            @RequestParam(required = false) Long teamId) {
+        return ApiResponse.of("OK", "报告引用已生成", service.createReport(actor, projectId, cycleId, teamId));
+    }
+
+    /** D20：按 reportId 的 FIXED 重读，验证原范围、分母、版本、配置并重新授权。 */
+    @GetMapping("/reports/{reportId}")
+    public ApiResponse<Contribution.FixedReport> readReport(@AuthenticationPrincipal AccountProfile actor,
+            @PathVariable long projectId, @PathVariable String reportId) {
+        return ApiResponse.of("OK", "报告固定版本重读", service.readReport(actor, projectId, reportId));
+    }
 }
