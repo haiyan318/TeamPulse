@@ -5,6 +5,7 @@ import static org.example.teampulse.application.collaboration.CollaborationExcep
 import java.time.LocalDate;
 import java.util.List;
 import org.example.teampulse.application.auth.AccountProfile;
+import org.example.teampulse.application.reporting.AuditRecorder;
 import org.example.teampulse.domain.Course;
 import org.example.teampulse.domain.Project;
 import org.example.teampulse.domain.UserAccount.Role;
@@ -16,9 +17,11 @@ import org.springframework.transaction.annotation.Transactional;
 @Transactional(readOnly = true)
 public class ProjectService {
     private final ProjectRepository repo;
+    private final AuditRecorder audit;
 
-    public ProjectService(ProjectRepository repo) {
+    public ProjectService(ProjectRepository repo, AuditRecorder audit) {
         this.repo = repo;
+        this.audit = audit;
     }
 
     public record CourseInput(String name, String term, Long version) {}
@@ -84,14 +87,14 @@ public class ProjectService {
     @Transactional
     public Project create(AccountProfile user, long courseId, ProjectInput input) {
         requireOwner(user, courseId);
-        return persist(user, validate(0, courseId, input, 0), "PROJECT_CREATED");
+        return persist(user, validate(0, courseId, input, 0), "PROJECT_CREATED", null);
     }
 
     @Transactional
     public Project update(AccountProfile user, long id, ProjectInput input) {
         var before = lockOwnedProject(user, id);
         if (input.version() == null || before.version() != input.version()) throw conflict();
-        return persist(user, validate(id, before.courseId(), input, before.version()), "PROJECT_UPDATED");
+        return persist(user, validate(id, before.courseId(), input, before.version()), "PROJECT_UPDATED", before);
     }
 
     @Transactional
@@ -99,14 +102,16 @@ public class ProjectService {
         var p = lockOwnedProject(user, id);
         if (p.version() != version) throw conflict();
         return persist(user, new Project(id, p.courseId(), p.name(), p.goal(), p.startDate(),
-                p.endDate(), "CLOSED", version, p.milestones()), "PROJECT_CLOSED");
+                p.endDate(), "CLOSED", version, p.milestones()), "PROJECT_CLOSED", p);
     }
 
-    private Project persist(AccountProfile user, Project data, String action) {
+    private Project persist(AccountProfile user, Project data, String action, Project before) {
         long id = repo.save(data);
         if (id == 0) throw conflict();
         var result = repo.project(id, false).orElseThrow();
         repo.recordChange(user.id(), action, id, result.toString());
+        audit.record(id, null, "PROJECT", id, action, user.id(), before, result,
+                "PROJECT_CLOSED".equals(action) ? "项目关闭" : "");
         return result;
     }
 

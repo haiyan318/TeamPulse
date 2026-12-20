@@ -1,0 +1,342 @@
+package org.example.teampulse;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.math.BigDecimal;
+import java.net.URI;
+import java.net.http.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.*;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.core.env.Environment;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.ActiveProfiles;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+/** R18/R19：报告持久化、下载二次鉴权、审计、归档只读与受控恢复。 */
+@ActiveProfiles("test")
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
+class ReportArchiveTests {
+    @Autowired Environment env;
+    @Autowired JsonMapper mapper;
+    @Autowired JdbcTemplate jdbc;
+    final HttpClient client = HttpClient.newHttpClient();
+
+    record Actor(String token, String username, long id) {}
+    record Ctx(long pid, long courseId, long team, long m1, long m2, long account1, long cycleId, long ruleId) {}
+
+    String baseUrl() { return "http://127.0.0.1:" + env.getRequiredProperty("local.server.port") + "/api"; }
+
+    JsonNode rawCall(Actor actor, String method, String path, Object body, int expected) throws Exception {
+        var req = HttpRequest.newBuilder(URI.create(baseUrl() + path)).header("Content-Type", "application/json");
+        if (actor != null) req.header("Authorization", "Bearer " + actor.token);
+        req.method(method, body == null ? HttpRequest.BodyPublishers.noBody()
+                : HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(body)));
+        var res = client.send(req.build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(expected, res.statusCode(), method + " " + path + " -> " + res.body());
+        return mapper.readTree(res.body());
+    }
+
+    JsonNode call(Actor actor, String method, String path, Object body, int expected) throws Exception {
+        return rawCall(actor, method, path, body, expected).get("data");
+    }
+
+    HttpResponse<byte[]> download(Actor actor, String path, int expected) throws Exception {
+        var req = HttpRequest.newBuilder(URI.create(baseUrl() + path));
+        if (actor != null) req.header("Authorization", "Bearer " + actor.token);
+        var res = client.send(req.GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+        assertEquals(expected, res.statusCode());
+        return res;
+    }
+
+    Actor actor(String role) throws Exception {
+        String name = "rp_" + UUID.randomUUID().toString().substring(0, 10);
+        String pwd = UUID.randomUUID().toString();
+        long id = call(null, "POST", "/auth/register",
+                Map.of("username", name, "password", pwd, "confirmPassword", pwd), 201).get("id").asLong();
+        jdbc.update("UPDATE user_account SET role=? WHERE id=?", role, id);
+        String token = call(null, "POST", "/auth/login", Map.of("username", name, "password", pwd), 200)
+                .get("token").asString();
+        return new Actor(token, name, id);
+    }
+
+    Map<String, BigDecimal> weights() {
+        Map<String, BigDecimal> w = new HashMap<>();
+        w.put("TASK_COMPLETION", new BigDecimal("0.25"));
+        w.put("ONTIME_COMPLETION", new BigDecimal("0.20"));
+        w.put("VALID_RECORD", new BigDecimal("0.15"));
+        w.put("EVIDENCE_QUALITY", new BigDecimal("0.20"));
+        w.put("PEER_REVIEW", new BigDecimal("0.10"));
+        w.put("TASK_DIFFICULTY", new BigDecimal("0.10"));
+        return w;
+    }
+
+    Ctx fixture(Actor teacher, Actor a, Actor b) throws Exception {
+        long cid = call(teacher, "POST", "/courses", Map.of("name", "报告课", "term", "2026 秋"), 200)
+                .get("id").asLong();
+        long pid = call(teacher, "POST", "/courses/" + cid + "/projects",
+                Map.of("name", "报告项目", "goal", "R18", "startDate", "2026-10-01", "endDate", "2026-12-31",
+                        "milestones", List.of(), "version", 0), 200).get("id").asLong();
+        var t = call(teacher, "POST", "/projects/" + pid + "/teams",
+                Map.of("name", "一组", "usernames", List.of(a.username, b.username)), 200);
+        long team = t.get("id").asLong();
+        long m1 = t.at("/members/0/id").asLong();
+        long m2 = t.at("/members/1/id").asLong();
+        long account1 = t.at("/members/0/accountId").asLong();
+        var cyc = call(teacher, "POST", "/projects/" + pid + "/peer-reviews/cycles",
+                Map.of("name", "10月互评", "startAt", "2026-10-01 00:00:00", "endAt", "2026-10-22 18:00:00",
+                        "teamIds", List.of(team),
+                        "indicators", List.of("协作配合", "沟通响应", "成果质量", "责任承担"),
+                        "scaleMin", 1, "scaleMax", 5, "minValidReviews", 1, "visibility", "TEACHER"), 200);
+        long cycleId = cyc.get("id").asLong();
+        call(teacher, "POST", "/projects/" + pid + "/peer-reviews/cycles/" + cycleId + "/open", null, 200);
+        var rule = call(teacher, "POST", "/projects/" + pid + "/contributions/rules",
+                Map.of("name", "候选规则", "cycleId", cycleId, "algorithmVersion", "P4_V1",
+                        "dataCutoff", "2026-10-22 18:00:00", "weights", weights(),
+                        "paramsJson", "{\"planAsOf\":\"CYCLE_START\",\"dueBoundary\":\"END_OF_DAY\",\"qualityAggregation\":\"PER_TASK_EQUAL\",\"peerAggregation\":\"PER_REVIEWER_EQUAL\"}"), 200);
+        long ruleId = rule.get("id").asLong();
+        call(teacher, "POST", "/projects/" + pid + "/contributions/rules/" + ruleId + "/activate", null, 200);
+        return new Ctx(pid, cid, team, m1, m2, account1, cycleId, ruleId);
+    }
+
+    long insertReturningId(String sql, Object... values) {
+        var keys = new org.springframework.jdbc.support.GeneratedKeyHolder();
+        jdbc.update(conn -> {
+            var ps = conn.prepareStatement(sql, new String[]{"id"});
+            for (int i = 0; i < values.length; i++) ps.setObject(i + 1, values[i]);
+            return ps;
+        }, keys);
+        return Objects.requireNonNull(keys.getKey()).longValue();
+    }
+
+    void seedFacts(Ctx c, Actor teacher) {
+        String rk = "seed-" + UUID.randomUUID();
+        long task = insertReturningId("""
+                INSERT INTO task(project_id,team_id,name,description,priority,difficulty,est_hours,
+                    start_date,due_date,owner_id,status,created_by,request_key,request_hash,created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, c.pid(), c.team(), "任务甲", "报告测试", 2, 3, 4.0,
+                java.sql.Date.valueOf("2026-10-01"), java.sql.Date.valueOf("2026-10-10"),
+                c.m1(), "DONE", teacher.id(), rk, "h" + rk, "2026-10-01 00:00:00");
+        jdbc.update("INSERT INTO task_assignment(task_id,member_id,is_main,revision,effective_at,operator_id,difficulty)"
+                + " VALUES (?,?,true,1,'2026-10-01 00:00:00',?,3)", task, c.m1(), teacher.id());
+        jdbc.update("INSERT INTO task_status_history(task_id,from_status,to_status,reason,operator_id,changed_at,row_version)"
+                + " VALUES (?,'REVIEWING','DONE','test',?,'2026-10-09 10:00:00',2)", task, teacher.id());
+        String erk = "ev-" + UUID.randomUUID();
+        long evidence = insertReturningId("""
+                INSERT INTO evidence(task_id,version_no,submitter_id,title,summary,kind,status,request_key,request_hash,created_at,submitted_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                """, task, 1, c.account1(), "成果", "已完成", "LINK", "APPROVED",
+                erk, "h" + erk, "2026-10-08 10:00:00", "2026-10-08 10:00:00");
+        jdbc.update("""
+                INSERT INTO review_record(task_id,evidence_id,evidence_version,action,reviewer_id,quality_score,task_row_version,created_at)
+                VALUES (?,?,?,?,?,?,?,?)
+                """, task, evidence, 1, "APPROVE", teacher.id(), 4, 1, "2026-10-09 10:00:00");
+        String wrk = "wl-" + UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO work_log(task_id,author_id,content,hours_spent,problems,next_plan,verify_status,verified_by,verified_at,request_key,request_hash,created_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, task, c.account1(), "完成开发", 4.0, "无", "无", "VERIFIED", teacher.id(),
+                "2026-10-08 10:00:00", wrk, "h" + wrk, "2026-10-08 10:00:00", "2026-10-08 10:00:00");
+        long sub = insertReturningId("""
+                INSERT INTO peer_review_submission(cycle_id,project_id,reviewer_id,reviewee_id,comment,request_key,payload_hash,submitted_at)
+                VALUES (?,?,?,?,?,?,?,?)
+                """, c.cycleId(), c.pid(), c.m2(), c.m1(), "积极", "pr-" + UUID.randomUUID(),
+                "ph" + UUID.randomUUID(), "2026-10-15 10:00:00");
+        int[] scores = {5, 5, 4, 4};
+        String[] dims = {"协作配合", "沟通响应", "成果质量", "责任承担"};
+        for (int i = 0; i < 4; i++) {
+            jdbc.update("INSERT INTO peer_review(submission_id,indicator_code,score) VALUES (?,?,?)",
+                    sub, dims[i], scores[i]);
+        }
+        long plan = insertReturningId(
+                "INSERT INTO schedule_plan_version(project_id,version_no,effective_at,created_by) VALUES (?,1,'2026-10-01 00:00:00',?)",
+                c.pid(), teacher.id());
+        jdbc.update("""
+                INSERT INTO schedule_plan_item(plan_version_id,project_id,task_id,planned_start_date,planned_due_date,planned_days,est_hours_snapshot)
+                SELECT ?,project_id,id,'2026-10-01','2026-10-10',6,4 FROM task WHERE project_id=?
+                """, plan, c.pid());
+    }
+
+    long publishV1(Ctx c, Actor teacher) throws Exception {
+        var gen = call(teacher, "POST", "/projects/" + c.pid() + "/contributions/generate",
+                Map.of("ruleVersionId", c.ruleId(), "cycleId", c.cycleId(), "memberId", c.m1(),
+                        "dataCutoff", "2026-10-22 18:00:00", "requestKey", "gen-" + UUID.randomUUID()), 200);
+        long resultId = gen.at("/result/id").asLong();
+        call(teacher, "POST", "/projects/" + c.pid() + "/contributions/publish?cycleId=" + c.cycleId()
+                + "&resultId=" + resultId + "&memberId=" + c.m1() + "&requestKey=pub-" + UUID.randomUUID(), null, 200);
+        return resultId;
+    }
+
+    long makeLeader(Ctx c, Actor teacher, long memberId) throws Exception {
+        long version = jdbc.queryForObject("SELECT version FROM team WHERE id=?", Long.class, c.team());
+        call(teacher, "PUT", "/projects/" + c.pid() + "/teams/" + c.team() + "/leader",
+                Map.of("memberId", memberId, "version", version), 200);
+        return version + 1;
+    }
+
+    Map<String, Object> reportBody(Ctx c, String requestKey) {
+        return Map.of("cycleId", c.cycleId(), "teamId", c.team(), "reportType", "FINAL",
+                "periodStart", "2026-10-01", "periodEnd", "2026-10-31",
+                "title", "阶段报告", "dataRange", "一组", "requestKey", requestKey);
+    }
+
+    JsonNode awaitReport(Actor actor, Ctx c, String reportId) throws Exception {
+        for (int i = 0; i < 100; i++) {
+            var view = call(actor, "GET", "/projects/" + c.pid() + "/reports/" + reportId, null, 200);
+            String status = view.get("status").asString();
+            if ("SUCCEEDED".equals(status) || "FAILED".equals(status)) return view;
+            Thread.sleep(100);
+        }
+        fail("报告异步生成超时");
+        return null;
+    }
+
+    @Test
+    void reportIsPersistentAsyncFrozenAndRevokedAccessDenied() throws Exception {
+        var teacher = actor("TEACHER");
+        var a = actor("STUDENT");
+        var b = actor("STUDENT");
+        var c = fixture(teacher, a, b);
+        seedFacts(c, teacher);
+        long v1 = publishV1(c, teacher);
+        makeLeader(c, teacher, c.m1());
+
+        // 普通成员即使属于本组也不能生成报告。
+        rawCall(b, "POST", "/projects/" + c.pid() + "/reports", reportBody(c, "report-b"), 403);
+
+        var created = call(a, "POST", "/projects/" + c.pid() + "/reports",
+                reportBody(c, "report-a-" + UUID.randomUUID()), 200);
+        String reportIdA = created.get("reportId").asString();
+        assertEquals("PENDING", created.get("status").asString());
+        var doneA = awaitReport(a, c, reportIdA);
+        assertEquals("SUCCEEDED", doneA.get("status").asString());
+        assertTrue(doneA.get("downloadable").asBoolean());
+        assertEquals(v1, doneA.at("/fixedReport/reference/results/0/resultId").asLong());
+
+        // 下载必须再次鉴权；拿到 reportId 也不能绕过。
+        var file = download(a, "/projects/" + c.pid() + "/reports/" + reportIdA + "/download", 200);
+        String html = new String(file.body(), StandardCharsets.UTF_8);
+        assertTrue(html.contains("阶段报告"));
+        assertTrue(html.contains("固定引用"));
+
+        // 发布 V2 后：A 仍按 V1 重读，B 使用 V2。
+        var appeal = call(a, "POST", "/projects/" + c.pid() + "/appeals", Map.of(
+                "originalResultId", v1, "disputeType", "OVERALL", "reason", "申诉",
+                "materials", List.of(Map.of("kind", "TEXT", "title", "材料", "content", "记录")),
+                "requestKey", "ap-" + UUID.randomUUID()), 200);
+        long appealId = appeal.get("id").asLong();
+        call(teacher, "POST", "/projects/" + c.pid() + "/appeals/" + appealId + "/accept",
+                Map.of("expectedStatusVersion", 1, "requestKey", "acc-" + UUID.randomUUID()), 200);
+        var decision = call(teacher, "POST", "/projects/" + c.pid() + "/appeals/" + appealId + "/decision",
+                Map.of("decision", "ACCEPT", "reason", "修正", "expectedStatusVersion", 2,
+                        "expectedBaseResultId", v1, "requestKey", "dec-" + UUID.randomUUID(),
+                        "adjustments", List.of(Map.of("indicatorCode", "TASK_COMPLETION", "newScore", 100))), 200);
+        long v2 = decision.at("/latestAppealRevision/resultId").asLong();
+        call(teacher, "POST", "/projects/" + c.pid() + "/contributions/publish?cycleId=" + c.cycleId()
+                + "&resultId=" + v2 + "&memberId=" + c.m1() + "&requestKey=pub-v2-" + UUID.randomUUID(), null, 200);
+        var createdB = call(a, "POST", "/projects/" + c.pid() + "/reports",
+                reportBody(c, "report-b-" + UUID.randomUUID()), 200);
+        String reportIdB = createdB.get("reportId").asString();
+        var doneB = awaitReport(a, c, reportIdB);
+        assertEquals(v2, doneB.at("/fixedReport/reference/results/0/resultId").asLong());
+        var rereadA = call(a, "GET", "/projects/" + c.pid() + "/reports/" + reportIdA, null, 200);
+        assertEquals(v1, rereadA.at("/fixedReport/reference/results/0/resultId").asLong());
+
+        // 失败后重试：完成前不冒充成功。
+        jdbc.update("UPDATE report_job SET status='FAILED',error_message='模拟失败',completed_at=NULL WHERE report_id=?",
+                reportIdA);
+        var retried = call(a, "POST", "/projects/" + c.pid() + "/reports/" + reportIdA + "/retry", null, 200);
+        assertEquals("PENDING", retried.get("status").asString());
+        assertEquals("SUCCEEDED", awaitReport(a, c, reportIdA).get("status").asString());
+
+        // 撤销组长授权后，旧报告不可读也不可下载。
+        makeLeader(c, teacher, c.m2());
+        rawCall(a, "GET", "/projects/" + c.pid() + "/reports/" + reportIdA, null, 403);
+        download(a, "/projects/" + c.pid() + "/reports/" + reportIdA + "/download", 403);
+    }
+
+    @Test
+    void archiveRequiresUnresolvedConfirmationThenReadOnlyRestoreAndAudit() throws Exception {
+        var teacher = actor("TEACHER");
+        var a = actor("STUDENT");
+        var b = actor("STUDENT");
+        var c = fixture(teacher, a, b);
+        seedFacts(c, teacher);
+        long v1 = publishV1(c, teacher);
+        makeLeader(c, teacher, c.m1());
+        var appeal = call(a, "POST", "/projects/" + c.pid() + "/appeals", Map.of(
+                "originalResultId", v1, "disputeType", "OVERALL", "reason", "未结申诉",
+                "materials", List.of(Map.of("kind", "TEXT", "title", "材料", "content", "记录")),
+                "requestKey", "arch-ap-" + UUID.randomUUID()), 200);
+
+        var blocked = rawCall(teacher, "POST", "/projects/" + c.pid() + "/archive",
+                Map.of("reason", "学期结束归档", "confirmUnresolved", false), 409);
+        assertEquals("ARCHIVE_UNRESOLVED_APPEALS", blocked.get("code").asString());
+
+        var archived = call(teacher, "POST", "/projects/" + c.pid() + "/archive",
+                Map.of("reason", "学期结束归档", "confirmUnresolved", true), 200);
+        assertTrue(archived.get("archived").asBoolean());
+        assertEquals("CLOSED", jdbc.queryForObject("SELECT status FROM project WHERE id=?", String.class, c.pid()));
+
+        // 归档后新写入口被拒绝，历史读取仍可用。
+        rawCall(teacher, "POST", "/projects/" + c.pid() + "/reports",
+                reportBody(c, "after-archive-" + UUID.randomUUID()), 409);
+        var mine = call(a, "GET", "/projects/" + c.pid() + "/contributions/me?cycleId=" + c.cycleId(), null, 200);
+        assertEquals(v1, mine.get("resultId").asLong());
+        rawCall(b, "POST", "/projects/" + c.pid() + "/archive/restore",
+                Map.of("reason", "普通成员不能解除"), 403);
+
+        var auditPage = call(teacher, "GET", "/projects/" + c.pid() + "/audit?pageNum=1&pageSize=100", null, 200);
+        List<String> actions = new ArrayList<>();
+        for (JsonNode e : auditPage.get("items")) actions.add(e.get("action").asString());
+        assertTrue(actions.contains("APPEAL_CREATED"));
+        assertTrue(actions.contains("PROJECT_ARCHIVED"));
+        assertTrue(actions.contains("CONTRIBUTION_RESULT_PUBLISHED"));
+
+        var restored = call(teacher, "POST", "/projects/" + c.pid() + "/archive/restore",
+                Map.of("reason", "补充材料后恢复"), 200);
+        assertFalse(restored.get("archived").asBoolean());
+        assertEquals("ACTIVE", jdbc.queryForObject("SELECT status FROM project WHERE id=?", String.class, c.pid()));
+        var auditAfter = call(teacher, "GET", "/projects/" + c.pid() + "/audit?pageNum=1&pageSize=100", null, 200);
+        boolean restoredEvent = false;
+        for (JsonNode e : auditAfter.get("items")) {
+            if ("PROJECT_RESTORED".equals(e.get("action").asString())) restoredEvent = true;
+        }
+        assertTrue(restoredEvent);
+        // 恢复后可以重新发起被阻塞的普通写入。
+        rawCall(teacher, "POST", "/projects/" + c.pid() + "/reports",
+                reportBody(c, "after-restore-" + UUID.randomUUID()), 200);
+    }
+
+    @Test
+    void archiveIntegrityReportsMissingFile() throws Exception {
+        var teacher = actor("TEACHER");
+        var a = actor("STUDENT");
+        var b = actor("STUDENT");
+        var c = fixture(teacher, a, b);
+        seedFacts(c, teacher);
+        publishV1(c, teacher);
+        makeLeader(c, teacher, c.m1());
+        var created = call(a, "POST", "/projects/" + c.pid() + "/reports",
+                reportBody(c, "integrity-" + UUID.randomUUID()), 200);
+        String reportId = created.get("reportId").asString();
+        awaitReport(a, c, reportId);
+        String fileKey = jdbc.queryForObject("SELECT file_key FROM report_job WHERE report_id=?",
+                String.class, reportId);
+        Path file = Path.of(System.getProperty("java.io.tmpdir"), "teampulse-test-files").resolve(fileKey);
+        assertTrue(Files.deleteIfExists(file));
+
+        var integrity = call(teacher, "GET", "/projects/" + c.pid() + "/archive/integrity", null, 200);
+        assertTrue(integrity.get("missing").toString().contains("REPORT#" + created.get("id").asLong()));
+        var blocked = rawCall(teacher, "POST", "/projects/" + c.pid() + "/archive",
+                Map.of("reason", "缺文件时必须拒绝"), 409);
+        assertEquals("ARCHIVE_INTEGRITY_FAILED", blocked.get("code").asString());
+        assertEquals("ACTIVE", jdbc.queryForObject("SELECT status FROM project WHERE id=?", String.class, c.pid()));
+    }
+}

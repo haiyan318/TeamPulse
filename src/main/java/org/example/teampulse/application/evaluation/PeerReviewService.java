@@ -10,6 +10,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.*;
 import org.example.teampulse.application.auth.AccountProfile;
 import org.example.teampulse.application.collaboration.ProjectService;
+import org.example.teampulse.application.reporting.AuditRecorder;
 import org.example.teampulse.domain.Membership;
 import org.example.teampulse.domain.PeerReview;
 import org.example.teampulse.domain.Team;
@@ -33,14 +34,17 @@ public class PeerReviewService {
     private final MembershipRepository memberships;
     private final PeerReviewRepository reviews;
     private final JsonMapper mapper;
+    private final AuditRecorder audit;
 
     public PeerReviewService(ProjectService projectService, ProjectRepository projects,
-                             MembershipRepository memberships, PeerReviewRepository reviews, JsonMapper mapper) {
+                             MembershipRepository memberships, PeerReviewRepository reviews, JsonMapper mapper,
+                             AuditRecorder audit) {
         this.projectService = projectService;
         this.projects = projects;
         this.memberships = memberships;
         this.reviews = reviews;
         this.mapper = mapper;
+        this.audit = audit;
     }
 
     public record CycleInput(String name, String startAt, String endAt, List<Long> teamIds,
@@ -78,7 +82,9 @@ public class PeerReviewService {
                 mapper.writeValueAsString(input.teamIds()), mapper.writeValueAsString(indicators),
                 scaleMin, scaleMax, minValid, visibility, actor.id(), now(), step);
         projects.recordChange(actor.id(), "REVIEW_CYCLE_CREATED", id, "project=" + projectId + ", name=" + name);
-        return reviews.findCycle(projectId, id).orElseThrow();
+        var created = reviews.findCycle(projectId, id).orElseThrow();
+        audit.record(projectId, null, "REVIEW_CYCLE", id, "REVIEW_CYCLE_CREATED", actor.id(), null, created, name);
+        return created;
     }
 
     @Transactional
@@ -95,7 +101,10 @@ public class PeerReviewService {
         String fingerprint = Hash.sha256(policy);
         if (!reviews.openCycle(projectId, cycleId, policy, fingerprint)) throw conflict();
         projects.recordChange(actor.id(), "REVIEW_CYCLE_OPENED", cycleId, "project=" + projectId);
-        return reviews.findCycle(projectId, cycleId).orElseThrow();
+        var opened = reviews.findCycle(projectId, cycleId).orElseThrow();
+        audit.record(projectId, null, "REVIEW_CYCLE", cycleId, "REVIEW_CYCLE_OPENED", actor.id(),
+                cycle, opened, "");
+        return opened;
     }
 
     public List<PeerReview.Cycle> listCycles(AccountProfile actor, long projectId) {
@@ -142,6 +151,8 @@ public class PeerReviewService {
         String response = mapper.writeValueAsString(Map.of("submissionId", id, "cycleId", cycle.id(), "status", "SUBMITTED"));
         reviews.writeReceipt(projectId, actor.id(), "PEER_REVIEW_SUBMIT", requestKey, payload, response, now);
         projects.recordChange(actor.id(), "PEER_REVIEW_SUBMITTED", id, "cycle=" + cycle.id() + ", reviewee=" + pair.reviewee().id());
+        audit.record(projectId, team.id(), "PEER_REVIEW", id, "PEER_REVIEW_SUBMITTED", actor.id(), null,
+                Map.of("cycleId", cycle.id(), "revieweeId", pair.reviewee().id(), "scores", scores), comment);
         return new PeerReview.Receipt(id, cycle.id(), "SUBMITTED", now);
     }
 

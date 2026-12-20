@@ -158,6 +158,9 @@ public class SchedulePlanService {
         projectService.detail(actor, projectId);
         Set<Long> visibleTaskIds = scopedVisibleTaskIds(actor, projectId);
         if (visibleTaskIds == null) {
+            // R19：只读项目不得因查询关键路径而写入分析快照。
+            boolean writable = projects.project(projectId, false).map(p -> p.isEditable()).orElse(false);
+            if (!writable) return getOrAnalyzeReadOnly(projectId);
             return getOrCompute(projectId, forceRefresh);
         }
         var triple = schedules.versionTriple(projectId);

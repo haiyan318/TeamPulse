@@ -36,6 +36,13 @@ class JdbcResultRepository implements ResultRepository {
     }
 
     @Override
+    public void lockScope(long projectId, long cycleId, long memberId) {
+        ensureScope(projectId, cycleId, memberId);
+        jdbc.query("SELECT * FROM evaluation_scope WHERE project_id=? AND cycle_id=? AND member_id=? FOR UPDATE",
+                (rs, i) -> mapScope(rs), projectId, cycleId, memberId);
+    }
+
+    @Override
     public long nextVersion(long projectId, long cycleId, long memberId) {
         Long v = jdbc.queryForObject("""
                 SELECT MAX(version_no) FROM contribution_result
@@ -69,6 +76,35 @@ class JdbcResultRepository implements ResultRepository {
                 UPDATE evaluation_scope SET current_work_result_id=?, version_seq=version_seq+1
                 WHERE project_id=? AND cycle_id=? AND member_id=?
                 """, resultId, projectId, cycleId, memberId);
+    }
+
+    @Override
+    public void saveRevision(long newResultId, long baseResultId, String mode, Long originAppealId,
+                             long operatorId, String reason, String deltaJson, LocalDateTime at) {
+        jdbc.update("""
+                INSERT INTO result_revision(new_result_id,base_result_id,mode,origin_appeal_id,operator_id,reason,delta_json,created_at)
+                VALUES (?,?,?,?,?,?,?,?)
+                """, newResultId, baseResultId, mode, originAppealId, operatorId, reason, deltaJson, at);
+    }
+
+    @Override
+    public String revisionDelta(long newResultId) {
+        return jdbc.query("SELECT delta_json FROM result_revision WHERE new_result_id=?",
+                (rs, i) -> rs.getString(1), newResultId).stream().findFirst().orElse(null);
+    }
+
+    @Override
+    public List<Long> revisionChain(long resultId) {
+        List<Long> chain = new ArrayList<>();
+        Long current = resultId;
+        while (current != null && chain.size() < 1000) {
+            chain.add(current);
+            Long base = jdbc.query("SELECT base_result_id FROM result_revision WHERE new_result_id=?",
+                    (rs, i) -> rs.getLong(1), current).stream().findFirst().orElse(null);
+            if (base == null || base.equals(current)) break;
+            current = base;
+        }
+        return chain;
     }
 
     @Override

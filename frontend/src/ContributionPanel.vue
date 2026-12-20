@@ -32,13 +32,19 @@ type Member = { id: number, accountId: number, username: string, active: boolean
 type Team = { id: number, name: string, members: Member[] }
 
 const props = defineProps<{ projectId: number, projectName: string, teacher: boolean, accountId: number }>()
-const emit = defineEmits<{ close: [], expired: [] }>()
+const emit = defineEmits<{ close: [], expired: [], appeal: [] }>()
 
 const dialog = ref<HTMLDialogElement>()
 
 function close() {
   dialog.value?.close()
   emit('close')
+}
+
+/** 从贡献结果直接进入同一项目的申诉页；父组件保留项目信息后切换弹窗。 */
+function toAppeal() {
+  emit('appeal')
+  dialog.value?.close()
 }
 
 const label: Record<string, string> = {
@@ -253,6 +259,7 @@ onUnmounted(() => dialog.value?.close())
   <dialog ref="dialog" class="board wide-dialog" @cancel.prevent="close">
     <div class="row">
       <h2>贡献分析 · {{ projectName }}</h2>
+      <button class="secondary" :disabled="busy" @click="toAppeal">申诉与补证</button>
       <button class="link" @click="close">关闭</button>
     </div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>

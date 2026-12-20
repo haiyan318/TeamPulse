@@ -23,6 +23,15 @@ services:
       - ./src/main/resources/db/008_dependency_policy.sql:/docker-entrypoint-initdb.d/008_dependency_policy.sql:ro
       - ./src/main/resources/db/009_schedule_snapshot.sql:/docker-entrypoint-initdb.d/009_schedule_snapshot.sql:ro
       - ./src/main/resources/db/010_risk_event.sql:/docker-entrypoint-initdb.d/010_risk_event.sql:ro
+      - ./src/main/resources/db/011_dashboard_snapshot.sql:/docker-entrypoint-initdb.d/011_dashboard_snapshot.sql:ro
+      - ./src/main/resources/db/012_peer_review.sql:/docker-entrypoint-initdb.d/012_peer_review.sql:ro
+      - ./src/main/resources/db/013_contribution_rules.sql:/docker-entrypoint-initdb.d/013_contribution_rules.sql:ro
+      - ./src/main/resources/db/014_contribution_result.sql:/docker-entrypoint-initdb.d/014_contribution_result.sql:ro
+      - ./src/main/resources/db/015_contribution_publication.sql:/docker-entrypoint-initdb.d/015_contribution_publication.sql:ro
+      - ./src/main/resources/db/016_peer_score_step.sql:/docker-entrypoint-initdb.d/016_peer_score_step.sql:ro
+      - ./src/main/resources/db/017_appeal.sql:/docker-entrypoint-initdb.d/017_appeal.sql:ro
+      - ./src/main/resources/db/018_report.sql:/docker-entrypoint-initdb.d/018_report.sql:ro
+      - ./src/main/resources/db/019_audit_archive.sql:/docker-entrypoint-initdb.d/019_audit_archive.sql:ro
     healthcheck:
       test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
       interval: 5s

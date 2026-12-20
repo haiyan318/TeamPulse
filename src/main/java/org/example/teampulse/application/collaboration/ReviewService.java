@@ -6,7 +6,9 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Map;
 import org.example.teampulse.application.auth.AccountProfile;
+import org.example.teampulse.application.reporting.AuditRecorder;
 import org.example.teampulse.domain.*;
 import org.example.teampulse.repository.*;
 import org.springframework.stereotype.Service;
@@ -23,16 +25,18 @@ public class ReviewService {
     private final EvidenceRepository evidences;
     private final ReviewRepository reviews;
     private final TaskStatusService statusService;
+    private final AuditRecorder audit;
 
     public ReviewService(GroupService groups, ProjectRepository projects, TaskRepository tasks,
                          EvidenceRepository evidences, ReviewRepository reviews,
-                         TaskStatusService statusService) {
+                         TaskStatusService statusService, AuditRecorder audit) {
         this.groups = groups;
         this.projects = projects;
         this.tasks = tasks;
         this.evidences = evidences;
         this.reviews = reviews;
         this.statusService = statusService;
+        this.audit = audit;
     }
 
     public record SubmitCommand(long evidenceId, long taskRowVersion, String note) {}
@@ -77,6 +81,9 @@ public class ReviewService {
                 actor.id(), note, null, nextVersion, now);
         projects.recordChange(actor.id(), "EVIDENCE_SUBMITTED", evidence.id(),
                 "task=" + taskId + ", version=v" + evidence.versionNo());
+        audit.record(projectId, teamId, "EVIDENCE", evidence.id(), "EVIDENCE_SUBMITTED", actor.id(),
+                Map.of("taskId", taskId, "taskStatus", task.status().name()),
+                Map.of("taskStatus", TaskStatus.REVIEWING.name(), "evidenceVersion", evidence.versionNo()), note);
         return outcome(actor, projectId, teamId, taskId);
     }
 
@@ -120,6 +127,9 @@ public class ReviewService {
                     actor.id(), comment, input.qualityScore(), nextVersion, now);
             projects.recordChange(actor.id(), "EVIDENCE_APPROVED", active.id(),
                     "task=" + taskId + ", version=v" + active.versionNo());
+            audit.record(projectId, teamId, "EVIDENCE", active.id(), "EVIDENCE_APPROVED", actor.id(),
+                    Map.of("taskId", taskId, "taskStatus", TaskStatus.REVIEWING.name()),
+                    Map.of("taskStatus", TaskStatus.DONE.name(), "evidenceVersion", active.versionNo()), comment);
         } else {
             check(input.qualityScore() == null, "退回审核时不能填写质量分");
             String comment = required(input.comment(), 500, "退回原因");
@@ -133,6 +143,9 @@ public class ReviewService {
                     actor.id(), comment, null, nextVersion, now);
             projects.recordChange(actor.id(), "EVIDENCE_REJECTED", active.id(),
                     "task=" + taskId + ", version=v" + active.versionNo());
+            audit.record(projectId, teamId, "EVIDENCE", active.id(), "EVIDENCE_REJECTED", actor.id(),
+                    Map.of("taskId", taskId, "taskStatus", TaskStatus.REVIEWING.name()),
+                    Map.of("taskStatus", TaskStatus.IN_PROGRESS.name(), "evidenceVersion", active.versionNo()), comment);
         }
         return outcome(actor, projectId, teamId, taskId);
     }
@@ -163,6 +176,9 @@ public class ReviewService {
                 actor.id(), reason, null, nextVersion, now);
         projects.recordChange(actor.id(), "EVIDENCE_REOPENED", approved.id(),
                 "task=" + taskId + ", version=v" + approved.versionNo());
+        audit.record(projectId, teamId, "EVIDENCE", approved.id(), "EVIDENCE_REOPENED", actor.id(),
+                Map.of("taskId", taskId, "taskStatus", TaskStatus.DONE.name()),
+                Map.of("taskStatus", TaskStatus.REVIEWING.name(), "evidenceVersion", approved.versionNo()), reason);
         return outcome(actor, projectId, teamId, taskId);
     }
 

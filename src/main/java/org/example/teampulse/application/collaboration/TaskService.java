@@ -9,6 +9,7 @@ import java.time.*;
 import java.util.*;
 import org.example.teampulse.application.auth.AccountProfile;
 import org.example.teampulse.application.collaboration.ProjectService.Page;
+import org.example.teampulse.application.reporting.AuditRecorder;
 import org.example.teampulse.domain.*;
 import org.example.teampulse.repository.*;
 import org.springframework.stereotype.Service;
@@ -20,11 +21,14 @@ public class TaskService {
     private final GroupService groups;
     private final ProjectRepository projects;
     private final TaskRepository tasks;
+    private final AuditRecorder audit;
 
-    public TaskService(GroupService groups, ProjectRepository projects, TaskRepository tasks) {
+    public TaskService(GroupService groups, ProjectRepository projects, TaskRepository tasks,
+                       AuditRecorder audit) {
         this.groups = groups;
         this.projects = projects;
         this.tasks = tasks;
+        this.audit = audit;
     }
 
     public record Command(String name, String description, LocalDate startDate, LocalDate dueDate,
@@ -58,9 +62,10 @@ public class TaskService {
         var members = assignments(input, team);
         boolean create = taskId == null;
         boolean planChanged = create;
+        Task beforeTask = null;
         if (!create) {
-            var existing = tasks.find(teamId, taskId).orElseThrow(CollaborationException::denied);
-            planChanged = !existing.details().samePlan(details);
+            beforeTask = tasks.find(teamId, taskId).orElseThrow(CollaborationException::denied);
+            planChanged = !beforeTask.details().samePlan(details);
         }
         long revision;
         if (create) {
@@ -83,7 +88,10 @@ public class TaskService {
             revision = input.rowVersion() + 1;
         }
         tasks.appendRevision(projectId, taskId, user.id(), revision, members, details.difficulty(), create, planChanged);
-        return tasks.find(teamId, taskId).orElseThrow();
+        Task saved = tasks.find(teamId, taskId).orElseThrow();
+        audit.record(projectId, teamId, "TASK", taskId, create ? "TASK_CREATED" : "TASK_UPDATED",
+                user.id(), beforeTask, saved, "");
+        return saved;
     }
 
     private Task.Details validate(Command c) {

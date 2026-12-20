@@ -8,6 +8,9 @@ import RiskPanel from './RiskPanel.vue'
 import DashboardPanel from './DashboardPanel.vue'
 import PeerReviewPanel from './PeerReviewPanel.vue'
 import ContributionPanel from './ContributionPanel.vue'
+import AppealPanel from './AppealPanel.vue'
+import ReportPanel from './ReportPanel.vue'
+import AuditArchivePanel from './AuditArchivePanel.vue'
 
 defineProps<{ teacher: boolean, accountId: number }>()
 const emit = defineEmits<{ expired: [] }>()
@@ -32,6 +35,9 @@ const riskProject = ref<Project | null>(null)
 const dashboardProject = ref<Project | null>(null)
 const peerProject = ref<Project | null>(null)
 const contributionProject = ref<Project | null>(null)
+const appealProject = ref<Project | null>(null)
+const reportProject = ref<Project | null>(null)
+const auditProject = ref<Project | null>(null)
 
 async function run(action: () => Promise<void>) {
   if (busy.value) return
@@ -100,6 +106,12 @@ function saveProject() {
     notice.value = '项目已保存'
     await loadProjects()
   })
+}
+
+function openAppealFromContribution() {
+  const p = contributionProject.value
+  contributionProject.value = null
+  appealProject.value = p
 }
 
 function closeProject(p: Project) {
@@ -185,6 +197,9 @@ function closeProject(p: Project) {
           <button class="secondary" :disabled="busy" @click="dashboardProject = p">进度看板</button>
           <button class="secondary" :disabled="busy" @click="peerProject = p">组内互评</button>
           <button class="secondary" :disabled="busy" @click="contributionProject = p">贡献分析</button>
+          <button class="secondary" :disabled="busy" @click="appealProject = p">申诉与补证</button>
+          <button class="secondary" :disabled="busy" @click="reportProject = p">报告</button>
+          <button class="secondary" :disabled="busy" @click="auditProject = p">审计与归档</button>
           <button class="secondary" :disabled="busy" @click="scheduleProject = p">计划与关键路径</button>
           <button class="secondary" :disabled="busy" @click="riskProject = p">风险总览</button>
           <template v-if="teacher && p.status === 'ACTIVE'">
@@ -200,7 +215,14 @@ function closeProject(p: Project) {
       <PeerReviewPanel v-if="peerProject" :project-id="peerProject.id" :project-name="peerProject.name"
         :teacher="teacher" :account-id="accountId" @close="peerProject = null" @expired="emit('expired')" />
       <ContributionPanel v-if="contributionProject" :project-id="contributionProject.id" :project-name="contributionProject.name"
-        :teacher="teacher" :account-id="accountId" @close="contributionProject = null" @expired="emit('expired')" />
+        :teacher="teacher" :account-id="accountId" @close="contributionProject = null"
+        @appeal="openAppealFromContribution" @expired="emit('expired')" />
+      <AppealPanel v-if="appealProject" :project-id="appealProject.id" :project-name="appealProject.name"
+        :teacher="teacher" :account-id="accountId" @close="appealProject = null" @expired="emit('expired')" />
+      <ReportPanel v-if="reportProject" :project-id="reportProject.id" :project-name="reportProject.name"
+        :teacher="teacher" @close="reportProject = null" @expired="emit('expired')" />
+      <AuditArchivePanel v-if="auditProject" :project-id="auditProject.id" :project-name="auditProject.name"
+        :teacher="teacher" @close="auditProject = null" @expired="emit('expired')" />
       <SchedulePanel v-if="scheduleProject" :project-id="scheduleProject.id" :project-name="scheduleProject.name"
         :teacher="teacher" :closed="scheduleProject.status !== 'ACTIVE'"
         @close="scheduleProject = null" @expired="emit('expired')" />
