@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { ApiError, request } from './auth'
 import './board.css'
 
@@ -14,6 +14,13 @@ type Team = { id: number, name: string, members: Member[] }
 
 const props = defineProps<{ projectId: number, projectName: string, teacher: boolean, accountId: number }>()
 const emit = defineEmits<{ close: [], expired: [] }>()
+
+const dialog = ref<HTMLDialogElement>()
+
+function close() {
+  dialog.value?.close()
+  emit('close')
+}
 
 const statusLabels: Record<Status, string> = { DRAFT: '草稿', OPEN: '进行中', CLOSED: '已结束' }
 const busy = ref(false)
@@ -114,14 +121,18 @@ function reviewees(c: Cycle): Member[] {
   return team ? team.members.filter(m => m.active && m.accountId !== props.accountId) : []
 }
 
-onMounted(load)
+onMounted(() => {
+  dialog.value?.showModal()
+  load()
+})
+onUnmounted(() => dialog.value?.close())
 </script>
 
 <template>
-  <dialog open class="board">
+  <dialog ref="dialog" class="board wide-dialog" @cancel.prevent="close">
     <div class="row">
       <h2>组内互评 · {{ projectName }}</h2>
-      <button class="link" @click="emit('close')">关闭</button>
+      <button class="link" @click="close">关闭</button>
     </div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-if="notice" role="status" class="notice">{{ notice }}</p>

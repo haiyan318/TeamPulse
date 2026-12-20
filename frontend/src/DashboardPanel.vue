@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { ApiError, request } from './auth'
 import './board.css'
 
@@ -17,6 +17,13 @@ type DetailPage = { items: DetailItem[], hasMore: boolean, total: number, pageNu
 
 const props = defineProps<{ projectId: number, projectName: string, teacher: boolean }>()
 const emit = defineEmits<{ close: [], expired: [] }>()
+
+const dialog = ref<HTMLDialogElement>()
+
+function close() {
+  dialog.value?.close()
+  emit('close')
+}
 
 const statusLabels: Record<Status, string> = {
   NOT_STARTED: '未开始', IN_PROGRESS: '进行中', REVIEWING: '待评审',
@@ -69,6 +76,7 @@ function loadDetail(status: Status, n = 1) {
 }
 
 onMounted(() => {
+  dialog.value?.showModal()
   void run(async () => {
     const rows: { id: number, name: string }[] = []
     for (let n = 1; ; n++) {
@@ -81,13 +89,14 @@ onMounted(() => {
     overview.value = await request<Overview>('/projects/' + props.projectId + '/dashboard')
   })
 })
+onUnmounted(() => dialog.value?.close())
 </script>
 
 <template>
-  <dialog open class="board">
+  <dialog ref="dialog" class="board wide-dialog" @cancel.prevent="close">
     <div class="row">
       <h2>进度看板 · {{ projectName }}</h2>
-      <button class="link" @click="emit('close')">关闭</button>
+      <button class="link" @click="close">关闭</button>
     </div>
     <div class="row controls">
       <label v-if="teams.length">统计范围
