@@ -98,7 +98,7 @@ class ReviewFixTests {
     long activeRule(Actor teacher, Project p, String cutoff) throws Exception {
         var rule = call(teacher, "POST", "/projects/" + p.pid() + "/contributions/rules",
                 Map.of("name", "回归规则", "cycleId", p.cycleId(), "algorithmVersion", "P4_V1",
-                        "dataCutoff", cutoff, "weights", weights(), "paramsJson", "{}"), 200);
+                        "dataCutoff", cutoff, "weights", weights(), "paramsJson", "{\"planAsOf\":\"CYCLE_START\",\"dueBoundary\":\"END_OF_DAY\",\"qualityAggregation\":\"PER_TASK_EQUAL\",\"peerAggregation\":\"PER_REVIEWER_EQUAL\"}"), 200);
         long ruleId = rule.get("id").asLong();
         call(teacher, "POST", "/projects/" + p.pid() + "/contributions/rules/" + ruleId + "/activate", null, 200);
         return ruleId;

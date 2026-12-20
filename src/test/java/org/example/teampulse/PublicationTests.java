@@ -84,7 +84,7 @@ class PublicationTests {
         call(teacher, "POST", "/projects/" + pid + "/peer-reviews/cycles/" + cycleId + "/open", null, 200);
         var rule = call(teacher, "POST", "/projects/" + pid + "/contributions/rules",
                 Map.of("name", "候选规则", "cycleId", cycleId, "algorithmVersion", "P4_V1",
-                        "dataCutoff", "2026-10-22 18:00:00", "weights", weights(), "paramsJson", "{}"), 200);
+                        "dataCutoff", "2026-10-22 18:00:00", "weights", weights(), "paramsJson", "{\"planAsOf\":\"CYCLE_START\",\"dueBoundary\":\"END_OF_DAY\",\"qualityAggregation\":\"PER_TASK_EQUAL\",\"peerAggregation\":\"PER_REVIEWER_EQUAL\"}"), 200);
         long ruleId = rule.get("id").asLong();
         call(teacher, "POST", "/projects/" + pid + "/contributions/rules/" + ruleId + "/activate", null, 200);
         return new Ctx(pid, cycleId, ruleId, m1, m2, account1, team);
@@ -110,6 +110,11 @@ class PublicationTests {
                 """, c.pid(), c.team(), "任务甲", "发布测试", 2, 3, 4.0,
                 java.sql.Date.valueOf("2026-10-01"), java.sql.Date.valueOf("2026-10-10"),
                 c.m1(), "DONE", teacher.id(), rk, "h" + rk, "2026-10-01 00:00:00");
+        // D13：截止时必须能确认分工与状态历史，否则来源不完整、相关项记缺失。
+        jdbc.update("INSERT INTO task_assignment(task_id,member_id,is_main,revision,effective_at,operator_id,difficulty)"
+                + " VALUES (?,?,true,1,'2026-10-01 00:00:00',?,3)", task, c.m1(), teacher.id());
+        jdbc.update("INSERT INTO task_status_history(task_id,from_status,to_status,reason,operator_id,changed_at,row_version)"
+                + " VALUES (?,'REVIEWING','DONE','test',?,'2026-10-09 10:00:00',2)", task, teacher.id());
         // 有效成果（APPROVED）
         String erk = "ev-" + UUID.randomUUID();
         long evidence = insertReturningId("""

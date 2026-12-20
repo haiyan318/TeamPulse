@@ -89,7 +89,7 @@ class Pr7FixTests {
         call(teacher, "POST", "/projects/" + pid + "/peer-reviews/cycles/" + cycleId + "/open", null, 200);
         var rule = call(teacher, "POST", "/projects/" + pid + "/contributions/rules",
                 Map.of("name", "候选规则", "cycleId", cycleId, "algorithmVersion", "P4_V1",
-                        "dataCutoff", "2026-10-22 18:00:00", "weights", weights(), "paramsJson", "{}"), 200);
+                        "dataCutoff", "2026-10-22 18:00:00", "weights", weights(), "paramsJson", "{\"planAsOf\":\"CYCLE_START\",\"dueBoundary\":\"END_OF_DAY\",\"qualityAggregation\":\"PER_TASK_EQUAL\",\"peerAggregation\":\"PER_REVIEWER_EQUAL\"}"), 200);
         long ruleId = rule.get("id").asLong();
         call(teacher, "POST", "/projects/" + pid + "/contributions/rules/" + ruleId + "/activate", null, 200);
         return new Ctx(pid, cycleId, ruleId, m1, m2, account1, team);
@@ -238,7 +238,7 @@ class Pr7FixTests {
         var c = fixture(t, actor("STUDENT"), actor("STUDENT"));
         String path = "/projects/" + c.pid() + "/contributions/rules";
         var r = call(t, "POST", path, Map.of("name", "候选2", "cycleId", c.cycleId(), "algorithmVersion", "P4_V1",
-                "dataCutoff", "2026-10-22 18:00:00", "weights", weights(), "paramsJson", "{}"), 200);
+                "dataCutoff", "2026-10-22 18:00:00", "weights", weights(), "paramsJson", "{\"planAsOf\":\"CYCLE_START\",\"dueBoundary\":\"END_OF_DAY\",\"qualityAggregation\":\"PER_TASK_EQUAL\",\"peerAggregation\":\"PER_REVIEWER_EQUAL\"}"), 200);
         call(t, "POST", path + "/" + r.get("id").asLong() + "/activate", null, 200);
         int active = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM rule_version WHERE project_id=? AND cycle_id=? AND status='ACTIVE' AND expires_at IS NULL",
@@ -403,7 +403,7 @@ class Pr7FixTests {
         zero.put("TASK_COMPLETION", new BigDecimal("0.35"));
         var rule = call(t, "POST", "/projects/" + c.pid() + "/contributions/rules",
                 Map.of("name", "零互评权重", "cycleId", c.cycleId(), "algorithmVersion", "P4_V1",
-                        "dataCutoff", "2026-10-22 18:00:00", "weights", zero, "paramsJson", "{}"), 200);
+                        "dataCutoff", "2026-10-22 18:00:00", "weights", zero, "paramsJson", "{\"planAsOf\":\"CYCLE_START\",\"dueBoundary\":\"END_OF_DAY\",\"qualityAggregation\":\"PER_TASK_EQUAL\",\"peerAggregation\":\"PER_REVIEWER_EQUAL\"}"), 200);
         call(t, "POST", "/projects/" + c.pid() + "/contributions/rules/" + rule.get("id").asLong() + "/activate",
                 null, 200);
 

@@ -71,7 +71,7 @@ class ContributionTests {
 
     Map<String, Object> ruleInput(String name, long cycleId, Map<String, BigDecimal> weights, String cutoff) {
         return Map.of("name", name, "cycleId", cycleId, "algorithmVersion", "P4_V1",
-                "dataCutoff", cutoff, "weights", weights, "paramsJson", "{}");
+                "dataCutoff", cutoff, "weights", weights, "paramsJson", "{\"planAsOf\":\"CYCLE_START\",\"dueBoundary\":\"END_OF_DAY\",\"qualityAggregation\":\"PER_TASK_EQUAL\",\"peerAggregation\":\"PER_REVIEWER_EQUAL\"}");
     }
 
     /** 建立教师+项目+小组（两名成员），并建立兼容的互评周期。 */

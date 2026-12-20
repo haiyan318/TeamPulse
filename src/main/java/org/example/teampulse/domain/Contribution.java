@@ -23,6 +23,27 @@ public record Contribution() {
     public static final String PLAN_HISTORY_MISSING = "PLAN_HISTORY_MISSING";
     /** 冻结事实标记：应评分对象缺少必需质量分。 */
     public static final String QUALITY_MISSING = "QUALITY_MISSING";
+    /** 冻结事实标记：截止时无法确认任务分工历史。 */
+    public static final String ASSIGNMENT_HISTORY_MISSING = "ASSIGNMENT_HISTORY_MISSING";
+    /** 冻结事实标记：截止时无法确认任务状态历史。 */
+    public static final String STATUS_HISTORY_MISSING = "STATUS_HISTORY_MISSING";
+    /** 冻结事实标记：截止时的工作记录版本未被核对（待核对修订不得沿用旧结论）。 */
+    public static final String VERIFICATION_VERSION_MISMATCH = "VERIFICATION_VERSION_MISMATCH";
+
+    /**
+     * D17：各算法版本必需的规则参数键。
+     * 省略参数、空对象或只含无关键的对象一律拒绝生效。
+     */
+    public static final Map<String, List<String>> REQUIRED_PARAMS = Map.of(
+            ALGORITHM_P4_V1, List.of("planAsOf", "dueBoundary", "qualityAggregation", "peerAggregation"));
+
+    /** D17：各算法版本允许的参数取值。 */
+    public static final Map<String, Map<String, List<String>>> ALLOWED_PARAM_VALUES = Map.of(
+            ALGORITHM_P4_V1, Map.of(
+                    "planAsOf", List.of("CYCLE_START", "FIRST_IN_CYCLE"),
+                    "dueBoundary", List.of("END_OF_DAY"),
+                    "qualityAggregation", List.of("PER_TASK_EQUAL"),
+                    "peerAggregation", List.of("PER_REVIEWER_EQUAL")));
 
     /** 评分规则版本。weights 为六项指标 0～1 权重，合计须为 1.0000。 */
     public record RuleVersion(
@@ -102,12 +123,27 @@ public record Contribution() {
         }
     }
 
-    /** 受控报告引用：报告取数返回的固定引用，供按 reportId 做 FIXED 重读（D20）。 */
+    /** 聚合口径版本：报告引用必须记录取数聚合逻辑版本，供 FIXED 重读比对。 */
+    public static final String AGGREGATION_VERSION = "AGG_V1";
+
+    /** D20：引用中的逐人结果依据，含该结果实际所用的规则版本与数据截止。 */
+    public record MemberResult(
+            long memberId, long resultId, long versionNo, BigDecimal displayScore,
+            LocalDateTime publishedAt, long ruleVersionId, LocalDateTime dataCutoff,
+            String algorithmVersion) {}
+
+    /**
+     * 受控报告引用：报告取数返回的固定引用，供按 reportId 做 FIXED 重读（D20）。
+     * 必须携带同一读视图的完整汇总：原范围标识、逐人结果清单、分母成员、聚合版本与取数时点。
+     */
     public record FixedReference(
             String reportId, String mode, long projectId, Long teamId, long cycleId,
-            int denominator, List<Long> denominatorMemberIds, long resultId, long versionNo,
+            String scopeKey, int denominator, List<Long> denominatorMemberIds,
+            List<MemberResult> results,
+            long resultId, long versionNo,
             long ruleVersionId, String algorithmVersion, Map<String, BigDecimal> weights,
-            String paramsJson, String publicationSetId, String fixedAt) {}
+            String paramsJson, String publicationSetId, String aggregationVersion,
+            String sourceReadAt, String fixedAt) {}
 
     /** FIXED 重读结果：原范围、分母、版本、配置与重新授权标记。 */
     public record FixedReport(

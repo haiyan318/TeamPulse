@@ -45,7 +45,7 @@ public class PeerReviewService {
 
     public record CycleInput(String name, String startAt, String endAt, List<Long> teamIds,
                              List<String> indicators, Integer scaleMin, Integer scaleMax,
-                             Integer minValidReviews, String visibility) {}
+                             Integer minValidReviews, String visibility, BigDecimal scoreStep) {}
     public record ScoreEntry(String indicatorCode, BigDecimal score) {}
     public record SubmitInput(long cycleId, Long teamId, long revieweeId, String comment,
                               String requestKey, List<ScoreEntry> scores) {}
@@ -66,13 +66,17 @@ public class PeerReviewService {
         int scaleMin = input.scaleMin() == null ? 1 : input.scaleMin();
         int scaleMax = input.scaleMax() == null ? 5 : input.scaleMax();
         check(scaleMin >= 0 && scaleMax > scaleMin, "量表上下限不合法");
+        // D10：周期必须明确评分步长并冻结；独立量表可保留小数步长，整数策略要求步长为 1。
+        BigDecimal step = input.scoreStep() == null ? BigDecimal.ONE : input.scoreStep().stripTrailingZeros();
+        check(step.compareTo(BigDecimal.ZERO) > 0, "评分步长须为正数");
+        check(step.stripTrailingZeros().scale() <= 4, "评分步长精度不合法");
         int minValid = input.minValidReviews() == null ? 1 : input.minValidReviews();
         check(minValid >= 1 && minValid <= 50, "最低有效份数须为 1～50");
         String visibility = input.visibility() == null ? "TEACHER" : input.visibility();
         check(Set.of("TEACHER", "MEMBER").contains(visibility), "可见范围不合法");
         long id = reviews.createCycle(projectId, name, start, end,
                 mapper.writeValueAsString(input.teamIds()), mapper.writeValueAsString(indicators),
-                scaleMin, scaleMax, minValid, visibility, actor.id(), now());
+                scaleMin, scaleMax, minValid, visibility, actor.id(), now(), step);
         projects.recordChange(actor.id(), "REVIEW_CYCLE_CREATED", id, "project=" + projectId + ", name=" + name);
         return reviews.findCycle(projectId, id).orElseThrow();
     }
@@ -82,11 +86,12 @@ public class PeerReviewService {
         projectService.lockOwnedProject(actor, projectId);
         var cycle = reviews.findCycle(projectId, cycleId).orElseThrow(CollaborationException::denied);
         check(cycle.status() == PeerReview.Cycle.Status.DRAFT, "仅草稿周期可以开放");
-        // 冻结策略：以当前配置生成指纹，开放后不可变。
+        // 冻结策略：以当前配置生成指纹，开放后不可变（含评分步长）。
         String policy = mapper.writeValueAsString(Map.of(
                 "teamIds", cycle.teamIds(), "indicators", cycle.indicators(),
                 "scaleMin", cycle.scaleMin(), "scaleMax", cycle.scaleMax(),
-                "minValidReviews", cycle.minValidReviews(), "visibility", cycle.visibility()));
+                "minValidReviews", cycle.minValidReviews(), "visibility", cycle.visibility(),
+                "scoreStep", cycle.scoreStep() == null ? BigDecimal.ONE : cycle.scoreStep()));
         String fingerprint = Hash.sha256(policy);
         if (!reviews.openCycle(projectId, cycleId, policy, fingerprint)) throw conflict();
         projects.recordChange(actor.id(), "REVIEW_CYCLE_OPENED", cycleId, "project=" + projectId);
@@ -101,6 +106,8 @@ public class PeerReviewService {
     @Transactional
     public PeerReview.Receipt submit(AccountProfile actor, long projectId, SubmitInput input) {
         check(input != null && input.cycleId() > 0, "请指定互评周期");
+        // D11：先锁定周期行串行化本周期提交，后续锁定读才能看到并发事务已提交的回执。
+        reviews.lockCycle(projectId, input.cycleId());
         var cycle = reviews.findCycle(projectId, input.cycleId()).orElseThrow(CollaborationException::denied);
         check(input.teamId() != null && input.teamId() > 0, "请指定所在小组");
         Team team = memberships.team(projectId, input.teamId())
@@ -112,40 +119,26 @@ public class PeerReviewService {
 
         String requestKey = required(input.requestKey(), 80, "请求键");
         String payload = payloadHash(cycle.id(), pair.reviewer().id(), pair.reviewee().id(), input.scores(), input.comment());
-        // 幂等：同键同载荷返回原提交；同键异载荷按设计返回 REQUEST_KEY_CONFLICT（D11）。
-        var prior = reviews.receipt(cycle.id(), pair.reviewer().id(), requestKey);
-        var existingOpt = reviews.findSubmission(cycle.id(), pair.reviewer().id(), pair.reviewee().id());
+
+        // D11/D12：原键重放——该请求键已成功即返回原提交号与时间，不受窗口是否已关闭影响。
+        var prior = reviews.receiptForUpdate(cycle.id(), pair.reviewer().id(), requestKey);
         if (prior.isPresent()) {
-            var existing = existingOpt.orElseThrow(CollaborationException::denied);
+            var existing = reviews.findSubmissionForUpdate(cycle.id(), pair.reviewer().id(), pair.reviewee().id())
+                    .orElseThrow(CollaborationException::denied);
             if (!existing.payloadHash().equals(payload)) throw requestKeyConflict();
             return new PeerReview.Receipt(existing.id(), cycle.id(), "SUBMITTED", existing.submittedAt());
         }
-        // D11/D12：并发或响应丢失后重试——已有提交且内容一致时回放原提交号与时间，
-        // 不再受窗口是否已关闭影响；内容不一致按重复评价拒绝。
-        if (existingOpt.isPresent()) {
-            var existing = existingOpt.get();
-            if (existing.payloadHash().equals(payload)) {
-                return new PeerReview.Receipt(existing.id(), cycle.id(), "SUBMITTED", existing.submittedAt());
-            }
-            check(false, "你已经评价过该成员");
-        }
 
+        // D24：新键不得按内容复用旧提交。窗口与业务唯一性都必须重新校验。
         LocalDateTime now = now();
         check(cycle.isOpen(now), "互评窗口未开放或已结束");
+        check(reviews.findSubmissionForUpdate(cycle.id(), pair.reviewer().id(), pair.reviewee().id()).isEmpty(),
+                "你已经评价过该成员");
 
         Map<String, BigDecimal> scores = validateScores(cycle, input.scores());
         String comment = optional(input.comment(), 2000, "评语");
-        long id;
-        try {
-            id = reviews.insertSubmission(cycle.id(), projectId, pair.reviewer().id(), pair.reviewee().id(),
-                    comment, requestKey, payload, now, scores);
-        } catch (org.springframework.dao.DuplicateKeyException e) {
-            // D11：并发同键同载荷必须全部返回相同提交号，仍只有一份提交、一份回执。
-            var existing = reviews.findSubmission(cycle.id(), pair.reviewer().id(), pair.reviewee().id())
-                    .orElseThrow(CollaborationException::conflict);
-            if (!existing.payloadHash().equals(payload)) throw requestKeyConflict();
-            return new PeerReview.Receipt(existing.id(), cycle.id(), "SUBMITTED", existing.submittedAt());
-        }
+        long id = reviews.insertSubmission(cycle.id(), projectId, pair.reviewer().id(), pair.reviewee().id(),
+                comment, requestKey, payload, now, scores);
         String response = mapper.writeValueAsString(Map.of("submissionId", id, "cycleId", cycle.id(), "status", "SUBMITTED"));
         reviews.writeReceipt(projectId, actor.id(), "PEER_REVIEW_SUBMIT", requestKey, payload, response, now);
         projects.recordChange(actor.id(), "PEER_REVIEW_SUBMITTED", id, "cycle=" + cycle.id() + ", reviewee=" + pair.reviewee().id());
@@ -195,6 +188,10 @@ public class PeerReviewService {
             check(v.compareTo(BigDecimal.valueOf(cycle.scaleMin())) >= 0
                     && v.compareTo(BigDecimal.valueOf(cycle.scaleMax())) <= 0,
                     "评分须在 " + cycle.scaleMin() + "～" + cycle.scaleMax() + " 之间");
+            // D10：冻结步长校验，整数策略在提交时拒绝小数。
+            check(cycle.stepAligned(v), "评分须为量表下限加步长 "
+                    + (cycle.scoreStep() == null ? "1" : cycle.scoreStep().stripTrailingZeros().toPlainString())
+                    + " 的整数倍");
         }
         return scores;
     }

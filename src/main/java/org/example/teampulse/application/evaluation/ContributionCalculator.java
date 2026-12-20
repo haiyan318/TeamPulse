@@ -40,15 +40,31 @@ public final class ContributionCalculator {
                 && !"CANCELLED".equals(t.status())).toList();
         int total = responsible.size();
 
+        // D13：分工、状态或核对历史在截止时无法确认时，不得按当前值出分，相关项必须记缺失。
+        boolean sourceComplete = responsible.stream().allMatch(Contribution.TaskFact::recordSourceComplete);
+        // D02：任一应评分对象缺计划基线，按时性即无法判定（不得忽略缺失任务后照常出分）。
+        boolean planGap = responsible.stream().anyMatch(Contribution.TaskFact::planHistoryMissing);
+
         // TASK_COMPLETION 任务完成 = 100 × 有效完成数 ÷ 有效责任任务数
         long done = responsible.stream().filter(t -> t.completed()).count();
-        items.put("TASK_COMPLETION", ratio(HUNDRED, done, total,
-                total == 0 ? "无有效责任任务：不适用" : "", total == 0 ? Contribution.ScoreState.NOT_APPLICABLE : null));
+        if (!sourceComplete) {
+            items.put("TASK_COMPLETION", new Item(null, Contribution.ScoreState.MISSING,
+                    "分工或状态历史在数据截止时无法确认：缺失", "", ""));
+        } else {
+            items.put("TASK_COMPLETION", ratio(HUNDRED, done, total,
+                    total == 0 ? "无有效责任任务：不适用" : "", total == 0 ? Contribution.ScoreState.NOT_APPLICABLE : null));
+        }
 
         // ONTIME_COMPLETION 按时完成 = 100 × 已到期且按期完成数 ÷ 已到期应完成数
         List<Contribution.TaskFact> due = responsible.stream().filter(t -> t.due()).toList();
         long onTime = due.stream().filter(t -> t.onTime()).count();
-        if (due.isEmpty()) {
+        if (!sourceComplete) {
+            items.put("ONTIME_COMPLETION", new Item(null, Contribution.ScoreState.MISSING,
+                    "分工或状态历史在数据截止时无法确认：缺失", "", ""));
+        } else if (planGap) {
+            items.put("ONTIME_COMPLETION", new Item(null, Contribution.ScoreState.MISSING,
+                    "存在应评分对象缺少计划基线，按时性无法判定：缺失", "", ""));
+        } else if (due.isEmpty()) {
             items.put("ONTIME_COMPLETION", new Item(null, Contribution.ScoreState.NOT_APPLICABLE,
                     "无到期任务：不适用", "", "0"));
         } else {
@@ -57,7 +73,6 @@ public final class ContributionCalculator {
 
         // VALID_RECORD 有效记录 = 100 × 有有效记录的任务数 ÷ 应记录任务数
         long recorded = responsible.stream().filter(t -> t.hasValidRecord()).count();
-        boolean sourceComplete = responsible.stream().allMatch(Contribution.TaskFact::recordSourceComplete);
         if (!sourceComplete || total == 0 && responsible.isEmpty()) {
             items.put("VALID_RECORD", new Item(null, Contribution.ScoreState.MISSING,
                     "记录来源不完整或版本不明：缺失", "", ""));
@@ -69,13 +84,13 @@ public final class ContributionCalculator {
         List<BigDecimal> perTaskQuality = new ArrayList<>();
         boolean qualityGap = false;
         for (Contribution.TaskFact t : responsible) {
+            // D15：逐个必需评分对象检查。同一任务有多项获准成果时，任一缺质量分都必须阻断，
+            // 不能因为「还有别的成果有分」就照常出分。
+            if (t.qualityMissing()) qualityGap = true;
             if (t.qualityScores() != null && !t.qualityScores().isEmpty()) {
                 BigDecimal sum = BigDecimal.ZERO;
                 for (int q : t.qualityScores()) sum = sum.add(BigDecimal.valueOf(q));
                 perTaskQuality.add(sum.divide(BigDecimal.valueOf(t.qualityScores().size()), 8, RoundingMode.HALF_UP));
-            } else if (t.qualityMissing()) {
-                // D15：应评分对象缺必需质量分时必须保留并显式缺失，不得被静默剔除后照常出分。
-                qualityGap = true;
             }
         }
         BigDecimal qualityWeight = weights.getOrDefault("EVIDENCE_QUALITY", BigDecimal.ZERO);

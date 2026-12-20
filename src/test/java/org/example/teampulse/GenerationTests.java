@@ -83,7 +83,7 @@ class GenerationTests {
         call(teacher, "POST", "/projects/" + pid + "/peer-reviews/cycles/" + cycleId + "/open", null, 200);
         var rule = call(teacher, "POST", "/projects/" + pid + "/contributions/rules",
                 Map.of("name", "候选规则", "cycleId", cycleId, "algorithmVersion", "P4_V1",
-                        "dataCutoff", "2026-10-22 18:00:00", "weights", weights(), "paramsJson", "{}"), 200);
+                        "dataCutoff", "2026-10-22 18:00:00", "weights", weights(), "paramsJson", "{\"planAsOf\":\"CYCLE_START\",\"dueBoundary\":\"END_OF_DAY\",\"qualityAggregation\":\"PER_TASK_EQUAL\",\"peerAggregation\":\"PER_REVIEWER_EQUAL\"}"), 200);
         long ruleId = rule.get("id").asLong();
         call(teacher, "POST", "/projects/" + pid + "/contributions/rules/" + ruleId + "/activate", null, 200);
         return new Ctx(pid, cycleId, ruleId, m1, m2);
@@ -114,10 +114,11 @@ class GenerationTests {
                 genInput(c, "key-1"), 200);
         assertEquals(resultId, replay.at("/result/id").asLong());
 
-        // 同键异载荷冲突
+        // D05：该请求键既已成功，换载荷重放也必须返回首次成功的完整响应，不得再报错或新增版本。
         Map<String, Object> changed = new HashMap<>(genInput(c, "key-1"));
         changed.put("dataCutoff", "2026-10-23 18:00:00");
-        rawCall(teacher, "POST", "/projects/" + c.pid() + "/contributions/generate", changed, 400);
+        var replayChanged = call(teacher, "POST", "/projects/" + c.pid() + "/contributions/generate", changed, 200);
+        assertEquals(resultId, replayChanged.at("/result/id").asLong());
 
         // D05：已有工作指针时换键首算返回已有版本，不新增版本（重新取数须走修正流程）
         var gen2 = call(teacher, "POST", "/projects/" + c.pid() + "/contributions/generate",

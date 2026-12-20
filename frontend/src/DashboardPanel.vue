@@ -81,9 +81,13 @@ function loadDetail(status: Status, n = 1) {
     if (teamId.value) q.set('teamId', String(teamId.value))
     const page = await request<DetailPage>('/projects/' + props.projectId + '/dashboard/detail?' + q.toString())
     detail.value = page
-    // D08：下钻发现原总览已失效时，同步刷新汇总与明细，避免两处口径不一致。
-    if (page.stale && overview.value) {
-      overview.value = { ...overview.value, counts: page.counts, evaluatedAt: page.evaluatedAt ?? overview.value.evaluatedAt }
+    // D08：下钻发现原总览已失效时，必须整体刷新同一时点的汇总、比率与关注明细，
+    // 只替换 counts 会留下过期的有效任务数、完成率与逾期列表。
+    if (page.stale) {
+      const q2 = new URLSearchParams()
+      if (teamId.value) q2.set('teamId', String(teamId.value))
+      q2.set('refresh', 'true')
+      overview.value = await request<Overview>('/projects/' + props.projectId + '/dashboard?' + q2.toString())
     }
   })
 }

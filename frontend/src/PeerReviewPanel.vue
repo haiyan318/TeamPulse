@@ -7,7 +7,7 @@ type Status = 'DRAFT' | 'OPEN' | 'CLOSED'
 type Cycle = {
   id: number, name: string, startAt: string, endAt: string, status: Status,
   teamIds: number[], indicators: string[], scaleMin: number, scaleMax: number,
-  minValidReviews: number, visibility: string, policyFingerprint: string
+  minValidReviews: number, visibility: string, policyFingerprint: string, scoreStep: number
 }
 type Member = { id: number, accountId: number, username: string, groupRole: string, active: boolean }
 type Team = { id: number, name: string, members: Member[] }
@@ -33,7 +33,7 @@ const selectedCycle = ref<number | null>(null)
 // 教师新建周期
 const form = ref({
   name: '', startAt: '', endAt: '', teamIds: [] as number[], indicators: '协作配合,沟通响应,成果质量,责任承担',
-  scaleMin: 1, scaleMax: 5, minValidReviews: 1, visibility: 'TEACHER'
+  scaleMin: 1, scaleMax: 5, minValidReviews: 1, visibility: 'TEACHER', scoreStep: 1
 })
 // 学生提交
 const submitForm = ref({ teamId: 0, revieweeId: 0, comment: '', scores: {} as Record<string, number> })
@@ -92,7 +92,8 @@ function createCycle() {
       name: f.name, startAt: f.startAt, endAt: f.endAt, teamIds: f.teamIds,
       indicators: f.indicators.split(',').map(s => s.trim()).filter(Boolean),
       scaleMin: Number(f.scaleMin), scaleMax: Number(f.scaleMax),
-      minValidReviews: Number(f.minValidReviews), visibility: f.visibility
+      minValidReviews: Number(f.minValidReviews), visibility: f.visibility,
+      scoreStep: Number(f.scoreStep)
     })
     notice.value = '互评周期已创建，请开放后成员方可提交'
     f.name = ''
@@ -195,6 +196,7 @@ onUnmounted(() => dialog.value?.close())
       <div class="row">
         <label>量表下限<input v-model.number="form.scaleMin" type="number" required></label>
         <label>量表上限<input v-model.number="form.scaleMax" type="number" required></label>
+        <label>评分步长<input v-model.number="form.scoreStep" type="number" step="0.5" min="0.5" required></label>
         <button class="primary" :disabled="busy">创建周期</button>
       </div>
     </form>
@@ -213,6 +215,7 @@ onUnmounted(() => dialog.value?.close())
         <strong>{{ cycles.find(c => c.id === selectedCycle)!.name }}</strong>
         <span>{{ cycles.find(c => c.id === selectedCycle)!.startAt }} ～ {{ cycles.find(c => c.id === selectedCycle)!.endAt }}</span>
         <span>量表 {{ cycles.find(c => c.id === selectedCycle)!.scaleMin }}～{{ cycles.find(c => c.id === selectedCycle)!.scaleMax }}</span>
+        <span>步长 {{ cycles.find(c => c.id === selectedCycle)!.scoreStep ?? 1 }}</span>
         <span>最低 {{ cycles.find(c => c.id === selectedCycle)!.minValidReviews }} 份</span>
       </div>
       <button v-if="teacher && cycles.find(c => c.id === selectedCycle)!.status === 'DRAFT'"

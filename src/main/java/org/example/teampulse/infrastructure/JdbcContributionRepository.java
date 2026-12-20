@@ -81,15 +81,26 @@ class JdbcContributionRepository implements ContributionRepository {
 
     /**
      * D04：同一项目+周期在同一时点最多一套有效规则。
-     * 先把同范围仍有效的旧版原子置为失效（保留历史与失效时间），再激活目标版本。
+     * 先在同一事务中锁定并取出目标规则及其周期，再按已取到的周期更新旧版和目标版。
+     * 不得在 UPDATE 的子查询里再读 rule_version 本身——MySQL 会报
+     * ERROR 1093 (You can't specify target table for update in FROM clause)。
      */
     @Override
     public boolean activateRule(long projectId, long ruleId, LocalDateTime at) {
+        // 锁定目标规则，取出其周期；项目行已由 lockOwnedProject 串行化。
+        List<Long> target = jdbc.query("""
+                SELECT cycle_id FROM rule_version
+                WHERE project_id=? AND id=? AND status='DRAFT'
+                FOR UPDATE
+                """, (rs, i) -> rs.getLong("cycle_id"), projectId, ruleId);
+        if (target.isEmpty()) return false;
+        long cycleId = target.get(0);
+
+        // 旧版原子失效并保留历史与失效时间（按已取到的周期，不再自引用同表）。
         jdbc.update("""
                 UPDATE rule_version SET status='DISABLED', expires_at=?
-                WHERE project_id=? AND status='ACTIVE' AND expires_at IS NULL AND id<>?
-                  AND cycle_id=(SELECT cycle_id FROM rule_version WHERE id=? AND project_id=?)
-                """, at, projectId, ruleId, ruleId, projectId);
+                WHERE project_id=? AND cycle_id=? AND status='ACTIVE' AND expires_at IS NULL AND id<>?
+                """, at, projectId, cycleId, ruleId);
         return jdbc.update("""
                 UPDATE rule_version SET status='ACTIVE', effective_at=?, expires_at=NULL
                 WHERE project_id=? AND id=? AND status='DRAFT'
@@ -158,13 +169,13 @@ class JdbcContributionRepository implements ContributionRepository {
     private record StatusAt(String status, LocalDateTime changedAt, long rowVersion, boolean fromHistory) {}
 
     private record PlanAt(Long planVersionId, Long planItemId, Long versionNo, LocalDate plannedDue,
-                          String selection) {}
+                          LocalDateTime effectiveAt, String selection) {}
 
     private record ReviewAt(long id, long evidenceId, String action, Integer qualityScore,
                             LocalDateTime createdAt) {}
 
-    private record LogAt(long id, String asOfStatus, Long asOfVerificationId,
-                         String currentStatus, LocalDateTime verifiedAt) {}
+    private record LogAt(long id, String asOfStatus, Long asOfVerificationId, Long asOfVerifiedVersion,
+                         Long asOfRevisionVersion, String currentStatus, LocalDateTime verifiedAt) {}
 
     @Override
     public String collectFacts(long projectId, long cycleId, long memberId, LocalDateTime cycleStart,
@@ -238,15 +249,17 @@ class JdbcContributionRepository implements ContributionRepository {
 
         for (TaskRow r : rows) {
             long taskId = r.id();
-            // D13：按截止时有效的分工取数，而不是任务当前负责人。
+            // D13：按截止时有效的分工取数，而不是任务当前负责人；历史缺失时不得退回当前主责。
             Assignment asOf = assignmentAt(taskId, dataCutoff);
-            long ownerId = asOf == null ? r.ownerId() : asOf.memberId();
+            boolean assignmentMissing = asOf == null;
+            long ownerId = assignmentMissing ? r.ownerId() : asOf.memberId();
             if (ownerId != memberId) continue;
-            int difficulty = asOf == null ? r.difficulty() : asOf.difficulty();
+            int difficulty = assignmentMissing ? r.difficulty() : asOf.difficulty();
 
-            // D13：按截止时有效的任务状态取数，取消/改派发生在截止之后不得影响本次冻结。
+            // D13：按截止时有效的任务状态取数；历史缺失时不得退回当前状态。
             StatusAt statusAt = statusAt(taskId, r.status(), dataCutoff);
-            if ("CANCELLED".equals(statusAt.status())) continue;
+            boolean statusMissing = !statusAt.fromHistory();
+            if (!statusMissing && "CANCELLED".equals(statusAt.status())) continue;
 
             // D02：计划基线。既有任务取周期起点版本；周期中新任务取截止前首个包含该任务的生效计划项。
             PlanAt plan = planAt(projectId, taskId, r.createdAt(), cycleStart, dataCutoff);
@@ -256,31 +269,40 @@ class JdbcContributionRepository implements ContributionRepository {
 
             // D14：每个成果只认截止时仍有效的最后一条审核动作；被重开的旧批准作废。
             List<ReviewAt> effective = effectiveReviews(taskId, dataCutoff);
-            boolean statusDone = "DONE".equals(statusAt.status());
+            boolean statusDone = !statusMissing && "DONE".equals(statusAt.status());
             boolean completed = statusDone && !effective.isEmpty();
-            LocalDateTime completedAt = statusAt.fromHistory() && statusDone
+            LocalDateTime completedAt = statusDone && statusAt.changedAt() != null
                     ? statusAt.changedAt()
                     : effective.stream().map(ReviewAt::createdAt).filter(Objects::nonNull)
                             .min(Comparator.naturalOrder()).orElse(null);
             boolean onTime = completed && plannedDue != null && completedAt != null
                     && !completedAt.isAfter(plannedDue.plusDays(1).atStartOfDay());
 
+            // D15：逐个必需评分对象检查，任一获准成果缺质量分即整体缺失（不得只取有分的）。
             List<Integer> quality = new ArrayList<>();
             List<Long> reviewIds = new ArrayList<>();
+            boolean anyQualityMissing = false;
             for (ReviewAt rv : effective) {
                 reviewIds.add(rv.id());
-                if (rv.qualityScore() != null) quality.add(rv.qualityScore());
+                if (rv.qualityScore() == null) anyQualityMissing = true;
+                else quality.add(rv.qualityScore());
             }
 
-            // D13：工作记录核对按截止时的核对历史取数，而不是当前状态。
+            // D13：工作记录核对按截止时的核对历史取数，并绑定截止时的修订版本。
             List<LogAt> logs = logsAt(taskId, ownerAccountId, dataCutoff);
             List<Long> verificationIds = new ArrayList<>();
             long validRecords = 0;
+            boolean versionMismatch = false;
             for (LogAt lg : logs) {
                 boolean valid;
                 if (lg.asOfStatus() != null) {
-                    valid = "VERIFIED".equals(lg.asOfStatus());
-                    if (lg.asOfVerificationId() != null) verificationIds.add(lg.asOfVerificationId());
+                    // 待核对修订不得沿用旧结论：核对绑定的版本必须等于截止时的修订版本。
+                    boolean bound = lg.asOfRevisionVersion() == null
+                            || lg.asOfVerifiedVersion() == null
+                            || lg.asOfVerifiedVersion().equals(lg.asOfRevisionVersion());
+                    if (!bound) versionMismatch = true;
+                    valid = bound && "VERIFIED".equals(lg.asOfStatus());
+                    if (valid && lg.asOfVerificationId() != null) verificationIds.add(lg.asOfVerificationId());
                 } else {
                     valid = "VERIFIED".equals(lg.currentStatus()) && lg.verifiedAt() != null
                             && !lg.verifiedAt().isAfter(dataCutoff);
@@ -288,29 +310,39 @@ class JdbcContributionRepository implements ContributionRepository {
                 if (valid) validRecords++;
             }
 
-            // D15：保留应评分对象；已完成但缺必需质量分时标记，不得被静默剔除。
+            // D15/D13：保留应评分对象并显式标记缺失，不得被静默剔除。
             List<String> notes = new ArrayList<>();
             if (planMissing) notes.add(Contribution.PLAN_HISTORY_MISSING);
-            if (completed && quality.isEmpty()) notes.add(Contribution.QUALITY_MISSING);
+            if (assignmentMissing) notes.add(Contribution.ASSIGNMENT_HISTORY_MISSING);
+            if (statusMissing) notes.add(Contribution.STATUS_HISTORY_MISSING);
+            if (versionMismatch) notes.add(Contribution.VERIFICATION_VERSION_MISMATCH);
+            if (completed && anyQualityMissing) notes.add(Contribution.QUALITY_MISSING);
             if (!completed) notes.add("未完成或缺完成性审核");
 
             Map<String, Object> t = new LinkedHashMap<>();
             t.put("taskId", taskId);
-            t.put("assignmentRevision", asOf == null ? null : asOf.revision());
-            t.put("statusRowVersion", statusAt.rowVersion());
+            t.put("assignmentRevision", assignmentMissing ? null : asOf.revision());
+            t.put("statusRowVersion", statusMissing ? null : statusAt.rowVersion());
             t.put("statusFromHistory", statusAt.fromHistory());
             t.put("planSelection", plan == null ? "MISSING" : plan.selection());
             t.put("planVersionId", plan == null ? null : plan.planVersionId());
             t.put("planItemId", plan == null ? null : plan.planItemId());
             t.put("planVersionNo", plan == null ? null : plan.versionNo());
+            // D17：冻结实际生效口径与完整选取依据。
+            t.put("planEffectiveAt", plan == null || plan.effectiveAt() == null ? null : plan.effectiveAt().toString());
+            t.put("planAsOf", cycleStart == null ? null : cycleStart.toString());
+            t.put("dueBoundary", plannedDue == null ? null : plannedDue.plusDays(1).atStartOfDay().toString());
             t.put("reviewRecordIds", reviewIds);
             t.put("workLogVerificationIds", verificationIds);
             trace.add(t);
 
-            out.add(new Contribution.TaskFact(taskId, r.name(), difficulty, ownerId, statusAt.status(),
+            // D13：分工或状态历史缺失时来源不完整，VALID_RECORD 必须记缺失而不是按当前值出分。
+            // 任务本身仍计入应评分对象（不得静默剔除），但完成性与按时性一律按"无法确认"处理。
+            boolean sourceComplete = !assignmentMissing && !statusMissing && !versionMismatch;
+            out.add(new Contribution.TaskFact(taskId, r.name(), difficulty, ownerId, r.status(),
                     completed, onTime, due, plannedDue,
                     plan == null || plan.versionNo() == null ? null : "V" + plan.versionNo(),
-                    true, validRecords > 0, quality, String.join(";", notes)));
+                    sourceComplete, validRecords > 0, quality, String.join(";", notes)));
         }
         return out;
     }
@@ -349,7 +381,7 @@ class JdbcContributionRepository implements ContributionRepository {
         boolean existing = taskCreatedAt != null && !taskCreatedAt.isAfter(cycleStart);
         if (existing) {
             List<PlanAt> rows = jdbc.query("""
-                    SELECT pi.plan_version_id, pi.id, spv.version_no, pi.planned_due_date
+                    SELECT pi.plan_version_id, pi.id, spv.version_no, pi.planned_due_date, spv.effective_at
                     FROM schedule_plan_item pi JOIN schedule_plan_version spv ON spv.id=pi.plan_version_id
                     WHERE pi.task_id=? AND pi.project_id=?
                       AND spv.id=(SELECT s2.id FROM schedule_plan_version s2
@@ -357,18 +389,18 @@ class JdbcContributionRepository implements ContributionRepository {
                                   ORDER BY s2.version_no DESC LIMIT 1)
                     """, (rs, i) -> new PlanAt(longOrNull(rs, "plan_version_id"), longOrNull(rs, "id"),
                     longOrNull(rs, "version_no"), rs.getObject("planned_due_date", LocalDate.class),
-                    "CYCLE_START"),
+                    rs.getObject("effective_at", LocalDateTime.class), "CYCLE_START"),
                     taskId, projectId, projectId, cycleStart);
             return rows.isEmpty() ? null : rows.get(0);
         }
         List<PlanAt> rows = jdbc.query("""
-                SELECT pi.plan_version_id, pi.id, spv.version_no, pi.planned_due_date
+                SELECT pi.plan_version_id, pi.id, spv.version_no, pi.planned_due_date, spv.effective_at
                 FROM schedule_plan_item pi JOIN schedule_plan_version spv ON spv.id=pi.plan_version_id
                 WHERE pi.task_id=? AND pi.project_id=? AND spv.effective_at<=?
                 ORDER BY spv.effective_at ASC, spv.version_no ASC
                 """, (rs, i) -> new PlanAt(longOrNull(rs, "plan_version_id"), longOrNull(rs, "id"),
                 longOrNull(rs, "version_no"), rs.getObject("planned_due_date", LocalDate.class),
-                "FIRST_IN_CYCLE"),
+                rs.getObject("effective_at", LocalDateTime.class), "FIRST_IN_CYCLE"),
                 taskId, projectId, cutoff);
         return rows.isEmpty() ? null : rows.get(0);
     }
@@ -391,7 +423,10 @@ class JdbcContributionRepository implements ContributionRepository {
         return effective;
     }
 
-    /** D13：截止时的核对历史优先；无核对历史时回退到工作记录当前核对状态。 */
+    /**
+     * D13：截止时的核对历史优先；无核对历史时回退到工作记录当前核对状态。
+     * 同时取出该次核对绑定的版本与截止时最新的修订版本，用于判定「待核对修订不得沿用旧结论」。
+     */
     private List<LogAt> logsAt(long taskId, long authorAccountId, LocalDateTime cutoff) {
         return jdbc.query("""
                 SELECT w.id, w.verify_status, w.verified_at,
@@ -400,14 +435,20 @@ class JdbcContributionRepository implements ContributionRepository {
                          ORDER BY v.verified_at DESC, v.id DESC LIMIT 1) AS asof_status,
                        (SELECT v.id FROM work_log_verification v
                          WHERE v.work_log_id=w.id AND v.verified_at<=?
-                         ORDER BY v.verified_at DESC, v.id DESC LIMIT 1) AS asof_id
+                         ORDER BY v.verified_at DESC, v.id DESC LIMIT 1) AS asof_id,
+                       (SELECT v.work_log_version FROM work_log_verification v
+                         WHERE v.work_log_id=w.id AND v.verified_at<=?
+                         ORDER BY v.verified_at DESC, v.id DESC LIMIT 1) AS asof_verified_version,
+                       (SELECT MAX(r.version_no) FROM work_log_revision r
+                         WHERE r.work_log_id=w.id AND r.edited_at<=?) AS asof_revision_version
                 FROM work_log w
                 WHERE w.task_id=? AND w.author_id=? AND w.created_at<=?
                 ORDER BY w.id
                 """, (rs, i) -> new LogAt(rs.getLong("id"), rs.getString("asof_status"),
-                longOrNull(rs, "asof_id"), rs.getString("verify_status"),
+                longOrNull(rs, "asof_id"), longOrNull(rs, "asof_verified_version"),
+                longOrNull(rs, "asof_revision_version"), rs.getString("verify_status"),
                 rs.getObject("verified_at", LocalDateTime.class)),
-                cutoff, cutoff, taskId, authorAccountId, cutoff);
+                cutoff, cutoff, cutoff, cutoff, taskId, authorAccountId, cutoff);
     }
 
     private record CycleCfg(String indicatorsJson, int scaleMin, int scaleMax) {}

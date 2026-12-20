@@ -13,7 +13,7 @@ type IndicatorScore = {
   reason: string, numerator: string, denominator: string
 }
 type Generation = {
-  result: { id: number, memberId: number, versionNo: number, status: string, refScore: number | null,
+  result: { id: number, cycleId: number, memberId: number, versionNo: number, status: string, refScore: number | null,
             displayScore: number | null, reasonCode: string } | null,
   scores: IndicatorScore[], publishable: boolean, hint: string,
   currentWork: { resultId: number, versionNo: number, status: string, publishable: boolean } | null
@@ -105,12 +105,20 @@ async function refresh() {
 
 async function fetchMine() {
   if (!cycleId.value) return
-  myResult.value = await request<MyResult | null>(
+  const key = selectionKey()
+  const data = await request<MyResult | null>(
     '/projects/' + props.projectId + '/contributions/me?cycleId=' + cycleId.value)
+  if (selectionKey() !== key) return
+  myResult.value = data
 }
 
 function membersOfTeam(): Member[] {
   return teams.value.find(t => t.id === teamId.value)?.members || []
+}
+
+/** D23：请求返回时若周期/小组/成员选择已变化，必须丢弃该响应，避免旧内容回填。 */
+function selectionKey(): string {
+  return `${cycleId.value}|${teamId.value}|${memberId.value}`
 }
 
 function saveRule() {
@@ -118,7 +126,12 @@ function saveRule() {
     await request('/projects/' + props.projectId + '/contributions/rules', 'POST', {
       name: ruleForm.value.name, cycleId: cycleId.value, algorithmVersion: 'P4_V1',
       dataCutoff: ruleForm.value.dataCutoff.replace('T', ' ') + ':00',
-      weights: ruleForm.value.weights, paramsJson: '{}'
+      weights: ruleForm.value.weights,
+      // D17：P4_V1 必需参数，缺一不可。
+      paramsJson: JSON.stringify({
+        planAsOf: 'CYCLE_START', dueBoundary: 'END_OF_DAY',
+        qualityAggregation: 'PER_TASK_EQUAL', peerAggregation: 'PER_REVIEWER_EQUAL'
+      })
     })
     notice.value = '规则版本已保存'
     ruleForm.value.name = ''
@@ -151,17 +164,24 @@ function generate() {
       return
     }
     if (!memberId.value) { error.value = '请先选择成员'; return }
-    generation.value = await request<Generation>('/projects/' + props.projectId + '/contributions/generate', 'POST', {
+    const key = selectionKey()
+    const data = await request<Generation>('/projects/' + props.projectId + '/contributions/generate', 'POST', {
       ruleVersionId: active.id, cycleId: cycleId.value, memberId: memberId.value,
       dataCutoff: active.dataCutoff.replace('T', ' '), requestKey: crypto.randomUUID()
     })
-    notice.value = generation.value.result?.status === 'DRAFT' ? '已生成草稿，可复核发布' : '数据不足，已保存明细'
+    if (selectionKey() !== key) return
+    generation.value = data
+    notice.value = data.result?.status === 'DRAFT' ? '已生成草稿，可复核发布' : '数据不足，已保存明细'
   })
 }
 
 async function fetchReview() {
-  generation.value = await request<Generation>('/projects/' + props.projectId + '/contributions/review?cycleId='
+  const key = selectionKey()
+  const data = await request<Generation>('/projects/' + props.projectId + '/contributions/review?cycleId='
     + cycleId.value + '&memberId=' + memberId.value)
+  // D23：迟到的复核响应不得把旧周期/旧成员的草稿与发布按钮带回界面。
+  if (selectionKey() !== key) return
+  generation.value = data
 }
 
 function review() {
@@ -170,17 +190,23 @@ function review() {
 
 function publish(resultId: number) {
   void run(async () => {
+    const key = selectionKey()
     await request('/projects/' + props.projectId + '/contributions/publish?cycleId=' + cycleId.value
       + '&resultId=' + resultId + '&memberId=' + memberId.value
       + '&requestKey=' + crypto.randomUUID(), 'POST')
     notice.value = '结果已发布'
     await fetchReview()
+    if (selectionKey() !== key) return
+    notice.value = '结果已发布'
   })
 }
 
 function loadPubSet() {
   void run(async () => {
-    pubSet.value = await request<PubSet>('/projects/' + props.projectId + '/contributions/publication-set?cycleId=' + cycleId.value)
+    const key = selectionKey()
+    const data = await request<PubSet>('/projects/' + props.projectId + '/contributions/publication-set?cycleId=' + cycleId.value)
+    if (selectionKey() !== key) return
+    pubSet.value = data
   })
 }
 
@@ -206,9 +232,10 @@ function onMemberChange() {
   error.value = ''
 }
 
-/** 仅当复核结果确属当前所选成员时才允许发布。 */
+/** 仅当复核结果确属当前所选周期与成员、且为当前工作版时才允许发布。 */
 function canPublish(): boolean {
-  return !!generation.value?.result && generation.value.result.memberId === memberId.value
+  const r = generation.value?.result
+  return !!r && r.memberId === memberId.value && r.cycleId === cycleId.value
 }
 
 function stateLabel(s: string) {
