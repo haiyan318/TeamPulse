@@ -139,7 +139,7 @@ class JdbcContributionRepository implements ContributionRepository {
                 rs.getInt("min_valid_reviews")), projectId, memberId, cycleId)
                 .stream().findFirst().orElseThrow();
 
-        List<Contribution.TaskFact> tasks = collectTasks(projectId, memberId, cycleStart, dataCutoff);
+        List<Contribution.TaskFact> tasks = collectTasks(projectId, memberId, m.accountId(), cycleStart, dataCutoff);
         Contribution.PeerFact peer = collectPeer(cycleId, memberId, m.minValidReviews(), algorithmVersion);
 
         Contribution.Facts facts = new Contribution.Facts(
@@ -148,7 +148,7 @@ class JdbcContributionRepository implements ContributionRepository {
         return mapper.writeValueAsString(facts);
     }
 
-    private List<Contribution.TaskFact> collectTasks(long projectId, long memberId,
+    private List<Contribution.TaskFact> collectTasks(long projectId, long memberId, long ownerAccountId,
                                                      LocalDateTime cycleStart, LocalDateTime dataCutoff) {
         List<Contribution.TaskFact> out = new ArrayList<>();
         List<TaskRow> rows = jdbc.query("""
@@ -182,7 +182,7 @@ class JdbcContributionRepository implements ContributionRepository {
             long validRecords = Objects.requireNonNull(jdbc.queryForObject("""
                     SELECT COUNT(*) FROM work_log
                     WHERE task_id=? AND author_id=? AND verify_status='VERIFIED' AND verified_at<=?
-                    """, Long.class, taskId, r.ownerId(), dataCutoff));
+                    """, Long.class, taskId, ownerAccountId, dataCutoff));
             List<Integer> quality = jdbc.query("""
                     SELECT quality_score FROM review_record
                     WHERE task_id=? AND action='APPROVE' AND quality_score IS NOT NULL AND created_at<=?
