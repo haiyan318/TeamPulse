@@ -71,8 +71,9 @@ public class ContributionController {
     @PostMapping("/publish")
     public ApiResponse<Contribution.Publication> publish(@AuthenticationPrincipal AccountProfile actor,
             @PathVariable long projectId, @RequestParam long cycleId, @RequestParam long resultId,
-            @RequestParam String requestKey) {
-        return ApiResponse.of("OK", "结果已发布", service.publish(actor, projectId, cycleId, resultId, requestKey));
+            @RequestParam(required = false) Long memberId, @RequestParam String requestKey) {
+        return ApiResponse.of("OK", "结果已发布",
+                service.publish(actor, projectId, cycleId, resultId, memberId, requestKey));
     }
 
     @GetMapping("/publication-set")

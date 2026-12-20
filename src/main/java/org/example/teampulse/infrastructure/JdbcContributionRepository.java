@@ -148,6 +148,15 @@ class JdbcContributionRepository implements ContributionRepository {
         return mapper.writeValueAsString(facts);
     }
 
+    /**
+     * 读取计划版本号。schedule_plan_version.version_no 为 BIGINT，驱动返回 Long；
+     * 直接 (Integer) 强转会在存在有效计划版本时抛 ClassCastException（HTTP 500），故按 Number 统一转换。
+     */
+    private static Integer planVersionOf(ResultSet rs) throws SQLException {
+        Object v = rs.getObject("plan_version");
+        return v == null ? null : ((Number) v).intValue();
+    }
+
     private List<Contribution.TaskFact> collectTasks(long projectId, long memberId, long ownerAccountId,
                                                      LocalDateTime cycleStart, LocalDateTime dataCutoff) {
         List<Contribution.TaskFact> out = new ArrayList<>();
@@ -165,7 +174,7 @@ class JdbcContributionRepository implements ContributionRepository {
                 ORDER BY t.id
                 """, (rs, i) -> new TaskRow(rs.getLong("id"), rs.getString("name"), rs.getInt("difficulty"),
                 rs.getLong("owner_id"), rs.getString("status"),
-                rs.getObject("planned_due", LocalDate.class), (Integer) rs.getObject("plan_version")),
+                rs.getObject("planned_due", LocalDate.class), planVersionOf(rs)),
                 cycleStart, projectId, memberId, dataCutoff);
         for (TaskRow r : rows) {
             long taskId = r.id();

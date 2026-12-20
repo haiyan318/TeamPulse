@@ -12,7 +12,7 @@ type IndicatorScore = {
   reason: string, numerator: string, denominator: string
 }
 type Generation = {
-  result: { id: number, versionNo: number, status: string, refScore: number | null,
+  result: { id: number, memberId: number, versionNo: number, status: string, refScore: number | null,
             displayScore: number | null, reasonCode: string } | null,
   scores: IndicatorScore[], publishable: boolean, hint: string
 }
@@ -148,7 +148,8 @@ function review() {
 function publish(resultId: number) {
   void run(async () => {
     await request('/projects/' + props.projectId + '/contributions/publish?cycleId=' + cycleId.value
-      + '&resultId=' + resultId + '&requestKey=' + crypto.randomUUID(), 'POST')
+      + '&resultId=' + resultId + '&memberId=' + memberId.value
+      + '&requestKey=' + crypto.randomUUID(), 'POST')
     notice.value = '结果已发布'
     await fetchReview()
   })
@@ -165,6 +166,19 @@ function onCycleChange() {
   myResult.value = undefined
   pubSet.value = undefined
   void run(refresh)
+}
+
+/** 切换成员：清空复核结果与发布集合，避免误发上一名成员的成绩。 */
+function onMemberChange() {
+  generation.value = undefined
+  pubSet.value = undefined
+  notice.value = ''
+  error.value = ''
+}
+
+/** 仅当复核结果确属当前所选成员时才允许发布。 */
+function canPublish(): boolean {
+  return !!generation.value?.result && generation.value.result.memberId === memberId.value
 }
 
 function stateLabel(s: string) {
@@ -223,7 +237,7 @@ onUnmounted(() => dialog.value?.close())
 
       <div class="row controls">
         <label>成员
-          <select v-model="memberId">
+          <select v-model="memberId" @change="onMemberChange()">
             <option :value="0">请选择</option>
             <option v-for="m in membersOfTeam()" :key="m.id" :value="m.id">{{ m.username }}</option>
           </select>
@@ -248,8 +262,11 @@ onUnmounted(() => dialog.value?.close())
           <span v-if="s.reason"> · {{ s.reason }}</span>
         </li>
       </ul>
-      <button v-if="generation.publishable && generation.result.status === 'DRAFT'"
+      <button v-if="generation.publishable && generation.result.status === 'DRAFT' && canPublish()"
         class="primary" :disabled="busy" @click="publish(generation.result!.id)">发布该版本</button>
+      <p v-else-if="generation.result.status === 'DRAFT'" class="sheet">
+        该结果不属于当前所选成员，请重新点击「复核当前工作版」后再发布。
+      </p>
     </template>
 
     <template v-if="!teacher && myResult">

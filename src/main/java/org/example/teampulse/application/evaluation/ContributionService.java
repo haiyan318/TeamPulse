@@ -222,10 +222,23 @@ public class ContributionService {
     @Transactional
     public Contribution.Publication publish(AccountProfile actor, long projectId, long cycleId,
                                             long resultId, String requestKey) {
+        return publish(actor, projectId, cycleId, resultId, null, requestKey);
+    }
+
+    /**
+     * 独立发布。memberId 非空时校验结果确属该成员，防止「切换成员后误发上一名成员成绩」。
+     */
+    @Transactional
+    public Contribution.Publication publish(AccountProfile actor, long projectId, long cycleId,
+                                            long resultId, Long memberId, String requestKey) {
         projectService.lockOwnedProject(actor, projectId);
         String key = required(requestKey, 80, "请求键");
         var r = results.result(resultId).orElseThrow(CollaborationException::denied);
         check(r.projectId() == projectId && r.cycleId() == cycleId, "结果不属于该项目/周期");
+        if (memberId != null) {
+            long target = requireMemberOfProject(projectId, memberId);
+            check(r.memberId() == target, "结果不属于当前所选成员，请重新复核后再发布");
+        }
         // DATA_INSUFFICIENT 结果不会进入 DRAFT，故状态为 DRAFT 即已通过门槛。
         if (r.status() != Contribution.ResultStatus.DRAFT) throw conflict();
         check(results.isCurrentWork(projectId, cycleId, r.memberId(), resultId), "不是当前工作版，请刷新后重试");
