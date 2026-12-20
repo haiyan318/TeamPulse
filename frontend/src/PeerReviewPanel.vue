@@ -56,14 +56,16 @@ function toLocalInput(dt: string): string {
   return dt ? dt.replace('T', ' ').slice(0, 16) : ''
 }
 
+async function fetchAll() {
+  cycles.value = await request<Cycle[]>('/projects/' + props.projectId + '/peer-reviews/cycles')
+  const rows = await request<{ items: Team[], hasMore: boolean }>(
+    '/projects/' + props.projectId + '/teams?pageNum=1&pageSize=50')
+  teams.value = rows.items
+  if (!selectedCycle.value && cycles.value.length) selectCycle(cycles.value[0])
+}
+
 function load() {
-  void run(async () => {
-    cycles.value = await request<Cycle[]>('/projects/' + props.projectId + '/peer-reviews/cycles')
-    const rows = await request<{ items: Team[], hasMore: boolean }>(
-      '/projects/' + props.projectId + '/teams?pageNum=1&pageSize=50')
-    teams.value = rows.items
-    if (!selectedCycle.value && cycles.value.length) selectCycle(cycles.value[0])
-  })
+  void run(fetchAll)
 }
 
 function selectCycle(c: Cycle) {
@@ -86,7 +88,7 @@ function createCycle() {
     })
     notice.value = '互评周期已创建，请开放后成员方可提交'
     f.name = ''
-    load()
+    await fetchAll()
   })
 }
 
@@ -94,7 +96,7 @@ function openCycle(c: Cycle) {
   void run(async () => {
     await request('/projects/' + props.projectId + '/peer-reviews/cycles/' + c.id + '/open', 'POST')
     notice.value = '周期已开放，策略已冻结'
-    load()
+    await fetchAll()
   })
 }
 
