@@ -266,7 +266,12 @@ public class ContributionService {
         int denominator = (int) teams.stream().flatMap(t -> t.members().stream())
                 .filter(m -> m.active()).count();
         List<Contribution.PublicationEntry> entries = new ArrayList<>();
+        // 同一成员可能存在多个已发布版本（复核/申诉后重发），集合视图只取最新版本。
+        Map<Long, Contribution.Result> latestByMember = new LinkedHashMap<>();
         for (Contribution.Result r : published) {
+            latestByMember.merge(r.memberId(), r, (a, b) -> b.versionNo() >= a.versionNo() ? b : a);
+        }
+        for (Contribution.Result r : latestByMember.values()) {
             var pub = results.publication(r.id());
             entries.add(new Contribution.PublicationEntry(r.memberId(), r.id(), r.versionNo(),
                     r.displayScore(), pub.map(Contribution.Publication::publishedAt).orElse(null)));

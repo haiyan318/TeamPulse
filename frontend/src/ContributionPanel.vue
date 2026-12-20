@@ -90,15 +90,13 @@ async function refresh() {
   teams.value = page.items
   if (!teamId.value && page.items.length) teamId.value = page.items[0].id
   if (!memberId.value && page.items.length && page.items[0].members.length) memberId.value = page.items[0].members[0].id
-  if (!props.teacher) await loadMine()
+  if (!props.teacher) await fetchMine()
 }
 
-function loadMine() {
-  void run(async () => {
-    if (!cycleId.value) return
-    myResult.value = await request<MyResult | null>(
-      '/projects/' + props.projectId + '/contributions/me?cycleId=' + cycleId.value)
-  })
+async function fetchMine() {
+  if (!cycleId.value) return
+  myResult.value = await request<MyResult | null>(
+    '/projects/' + props.projectId + '/contributions/me?cycleId=' + cycleId.value)
 }
 
 function membersOfTeam(): Member[] {
@@ -138,11 +136,13 @@ function generate() {
   })
 }
 
+async function fetchReview() {
+  generation.value = await request<Generation>('/projects/' + props.projectId + '/contributions/review?cycleId='
+    + cycleId.value + '&memberId=' + memberId.value)
+}
+
 function review() {
-  void run(async () => {
-    generation.value = await request<Generation>('/projects/' + props.projectId + '/contributions/review?cycleId='
-      + cycleId.value + '&memberId=' + memberId.value)
-  })
+  void run(fetchReview)
 }
 
 function publish(resultId: number) {
@@ -150,7 +150,7 @@ function publish(resultId: number) {
     await request('/projects/' + props.projectId + '/contributions/publish?cycleId=' + cycleId.value
       + '&resultId=' + resultId + '&requestKey=' + crypto.randomUUID(), 'POST')
     notice.value = '结果已发布'
-    await review()
+    await fetchReview()
   })
 }
 
@@ -158,6 +158,13 @@ function loadPubSet() {
   void run(async () => {
     pubSet.value = await request<PubSet>('/projects/' + props.projectId + '/contributions/publication-set?cycleId=' + cycleId.value)
   })
+}
+
+function onCycleChange() {
+  generation.value = undefined
+  myResult.value = undefined
+  pubSet.value = undefined
+  void run(refresh)
 }
 
 function stateLabel(s: string) {
@@ -182,7 +189,7 @@ onUnmounted(() => dialog.value?.close())
 
     <div class="row controls">
       <label>互评周期
-        <select v-model="cycleId" @change="refresh(); generation = undefined; myResult = undefined; pubSet = undefined">
+        <select v-model="cycleId" @change="onCycleChange()">
           <option :value="0">请选择</option>
           <option v-for="c in cycles" :key="c.id" :value="c.id">{{ c.name }} · {{ c.status }}</option>
         </select>
