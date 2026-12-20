@@ -21,4 +21,13 @@ public interface ResultRepository {
                       String payloadHash, String responseJson, java.time.LocalDateTime at);
     /** 生成结果总量（用于统计与测试）。 */
     long countResults();
+
+    /** 发布：结果须为 DRAFT；以主键唯一约束保证并发只成功一次。返回发布记录。 */
+    boolean publish(long resultId, long projectId, long cycleId, long memberId, long publisherId, java.time.LocalDateTime at);
+    Optional<Contribution.Publication> publication(long resultId);
+    boolean markPublished(long resultId);
+    /** 当前工作指针是否仍指向该结果（发布前复验）。 */
+    boolean isCurrentWork(long projectId, long cycleId, long memberId, long resultId);
+    /** 某周期已发布结果（按成员）。 */
+    List<Contribution.Result> publishedResults(long projectId, long cycleId, Long teamId);
 }

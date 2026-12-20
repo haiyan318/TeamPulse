@@ -126,6 +126,57 @@ class JdbcResultRepository implements ResultRepository {
         return n == null ? 0 : n;
     }
 
+    @Override
+    public boolean publish(long resultId, long projectId, long cycleId, long memberId,
+                           long publisherId, LocalDateTime at) {
+        try {
+            jdbc.update("""
+                    INSERT INTO result_publication(result_id,project_id,cycle_id,member_id,publisher_id,published_at)
+                    VALUES (?,?,?,?,?,?)
+                    """, resultId, projectId, cycleId, memberId, publisherId, at);
+            return true;
+        } catch (org.springframework.dao.DuplicateKeyException e) {
+            return false;
+        }
+    }
+
+    @Override
+    public Optional<Contribution.Publication> publication(long resultId) {
+        return jdbc.query("SELECT * FROM result_publication WHERE result_id=?",
+                (rs, i) -> new Contribution.Publication(rs.getLong("result_id"), rs.getLong("project_id"),
+                        rs.getLong("cycle_id"), rs.getLong("member_id"), rs.getLong("publisher_id"),
+                        rs.getObject("published_at", LocalDateTime.class)), resultId).stream().findFirst();
+    }
+
+    @Override
+    public boolean markPublished(long resultId) {
+        return jdbc.update("UPDATE contribution_result SET result_status='PUBLISHED' WHERE id=? AND result_status='DRAFT'",
+                resultId) == 1;
+    }
+
+    @Override
+    public boolean isCurrentWork(long projectId, long cycleId, long memberId, long resultId) {
+        Long cur = jdbc.queryForObject("""
+                SELECT current_work_result_id FROM evaluation_scope
+                WHERE project_id=? AND cycle_id=? AND member_id=?
+                """, Long.class, projectId, cycleId, memberId);
+        return cur != null && cur == resultId;
+    }
+
+    @Override
+    public List<Contribution.Result> publishedResults(long projectId, long cycleId, Long teamId) {
+        String sql = """
+                SELECT r.* FROM contribution_result r
+                JOIN result_publication p ON p.result_id=r.id
+                WHERE r.project_id=? AND r.cycle_id=?
+                """;
+        if (teamId != null) {
+            sql += " AND r.member_id IN (SELECT id FROM membership WHERE team_id=?)";
+            return jdbc.query(sql + " ORDER BY r.member_id", (rs, i) -> mapResult(rs), projectId, cycleId, teamId);
+        }
+        return jdbc.query(sql + " ORDER BY r.member_id", (rs, i) -> mapResult(rs), projectId, cycleId);
+    }
+
     private Contribution.Scope mapScope(ResultSet rs) throws SQLException {
         long wid = rs.getLong("current_work_result_id");
         return new Contribution.Scope(rs.getLong("project_id"), rs.getLong("cycle_id"), rs.getLong("member_id"),

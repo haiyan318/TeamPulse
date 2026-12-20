@@ -67,4 +67,18 @@ public class ContributionController {
             @PathVariable long projectId, @RequestParam long cycleId) {
         return ApiResponse.of("OK", "本人贡献结果", service.myResult(actor, projectId, cycleId).orElse(null));
     }
+
+    @PostMapping("/publish")
+    public ApiResponse<Contribution.Publication> publish(@AuthenticationPrincipal AccountProfile actor,
+            @PathVariable long projectId, @RequestParam long cycleId, @RequestParam long resultId,
+            @RequestParam String requestKey) {
+        return ApiResponse.of("OK", "结果已发布", service.publish(actor, projectId, cycleId, resultId, requestKey));
+    }
+
+    @GetMapping("/publication-set")
+    public ApiResponse<Contribution.PublicationSet> publicationSet(@AuthenticationPrincipal AccountProfile actor,
+            @PathVariable long projectId, @RequestParam long cycleId,
+            @RequestParam(required = false) Long teamId) {
+        return ApiResponse.of("OK", "已发布集合", service.publicationSet(actor, projectId, cycleId, teamId));
+    }
 }

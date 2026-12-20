@@ -218,17 +218,76 @@ public class ContributionService {
         return new Contribution.Generation(r, scores, publishable, r.reasonCode());
     }
 
+    /** 独立发布：仅当前 DRAFT 且为当前工作版、满足门槛可发布；并发只成功一次。 */
+    @Transactional
+    public Contribution.Publication publish(AccountProfile actor, long projectId, long cycleId,
+                                            long resultId, String requestKey) {
+        projectService.lockOwnedProject(actor, projectId);
+        String key = required(requestKey, 80, "请求键");
+        var r = results.result(resultId).orElseThrow(CollaborationException::denied);
+        check(r.projectId() == projectId && r.cycleId() == cycleId, "结果不属于该项目/周期");
+        // DATA_INSUFFICIENT 结果不会进入 DRAFT，故状态为 DRAFT 即已通过门槛。
+        if (r.status() != Contribution.ResultStatus.DRAFT) throw conflict();
+        check(results.isCurrentWork(projectId, cycleId, r.memberId(), resultId), "不是当前工作版，请刷新后重试");
+
+        String payload = Hash.sha256(String.join("|", String.valueOf(resultId), String.valueOf(cycleId)));
+        var prior = results.receiptPayload(projectId, actor.id(), "CONTRIBUTION_PUBLISH", key);
+        if (prior.isPresent()) {
+            check(prior.get()[0].equals(payload), "相同请求键的载荷不一致，请使用新的请求键");
+            long publishedId = Long.parseLong(mapper.readTree(prior.get()[1]).get("resultId").asString());
+            return results.publication(publishedId).orElseThrow(CollaborationException::denied);
+        }
+        LocalDateTime at = now();
+        if (!results.publish(resultId, projectId, cycleId, r.memberId(), actor.id(), at)) {
+            throw conflict();
+        }
+        results.markPublished(resultId);
+        Contribution.Publication pub = results.publication(resultId).orElseThrow();
+        String response = mapper.writeValueAsString(Map.of("resultId", String.valueOf(resultId)));
+        results.writeReceipt(projectId, actor.id(), "CONTRIBUTION_PUBLISH", key, payload, response, at);
+        return pub;
+    }
+
+    /** 已发布集合查询：CURRENT 按当前授权与范围读取。 */
+    public Contribution.PublicationSet publicationSet(AccountProfile actor, long projectId,
+                                                      long cycleId, Long teamId) {
+        projectService.detail(actor, projectId);
+        if (actor.role() != org.example.teampulse.domain.UserAccount.Role.TEACHER) {
+            // 学生仅限本人所在小组
+            var own = memberships.teams(projectId, actor.id(), 0, 100).stream().findFirst()
+                    .orElseThrow(CollaborationException::denied);
+            teamId = own.id();
+        }
+        final Long scopeTeam = teamId;
+        List<Contribution.Result> published = results.publishedResults(projectId, cycleId, scopeTeam);
+        // 分母：范围内有效成员数（按成员关系 ID）。
+        var teams = scopeTeam == null ? memberships.teams(projectId, null, 0, 1000)
+                : memberships.teams(projectId, null, 0, 1000).stream().filter(t -> t.id() == scopeTeam).toList();
+        int denominator = (int) teams.stream().flatMap(t -> t.members().stream())
+                .filter(m -> m.active()).count();
+        List<Contribution.PublicationEntry> entries = new ArrayList<>();
+        for (Contribution.Result r : published) {
+            var pub = results.publication(r.id());
+            entries.add(new Contribution.PublicationEntry(r.memberId(), r.id(), r.versionNo(),
+                    r.displayScore(), pub.map(Contribution.Publication::publishedAt).orElse(null)));
+        }
+        entries.sort(Comparator.comparingLong(Contribution.PublicationEntry::memberId));
+        String setId = Hash.sha256(String.join("|", String.valueOf(projectId), String.valueOf(cycleId),
+                String.valueOf(scopeTeam), entries.stream().map(e -> e.resultId() + ":" + e.versionNo()).collect(java.util.stream.Collectors.joining(","))));
+        return new Contribution.PublicationSet(setId, projectId, scopeTeam, cycleId, denominator, entries, now().toString());
+    }
+
     /** 成员本人已发布结果查询。 */
     public Optional<Contribution.MyResult> myResult(AccountProfile actor, long projectId, long cycleId) {
         var ownTeams = memberships.teams(projectId, actor.id(), 0, 100);
         long memberId = ownTeams.stream().flatMap(t -> t.members().stream())
                 .filter(m -> m.accountId() == actor.id()).findFirst().orElseThrow(CollaborationException::denied).id();
-        // 取该周期最新已发布版本
         return results.resultsFor(projectId, cycleId, memberId).stream()
                 .filter(r -> r.status() == Contribution.ResultStatus.PUBLISHED)
                 .max(Comparator.comparingLong(Contribution.Result::versionNo))
                 .map(r -> new Contribution.MyResult(r.id(), cycleId, r.versionNo(), r.displayScore(),
-                        null, results.scores(r.id())));
+                        results.publication(r.id()).map(Contribution.Publication::publishedAt).orElse(null),
+                        results.scores(r.id())));
     }
 
     private Contribution.Generation cachedGeneration(JsonNode cached) {
