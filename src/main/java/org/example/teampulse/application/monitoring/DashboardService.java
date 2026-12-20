@@ -76,6 +76,8 @@ public class DashboardService {
 
     private record Scope(Long teamId, String scopeKey, boolean crossTeam) {}
 
+    /** 统计总览：命中新鲜快照则复用，否则重算并写入快照（写操作需读写事务，覆盖类级 readOnly）。 */
+    @Transactional
     public Dashboard.Overview overview(AccountProfile actor, long projectId, Long teamId, boolean refresh) {
         Scope scope = resolveScope(actor, projectId, teamId);
         var triple = schedules.versionTriple(projectId);
