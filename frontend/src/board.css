@@ -96,3 +96,15 @@ body:has(.board[open]) { overflow: hidden; }
   .board .task-fields { grid-template-columns: minmax(0,1fr); }
   .lane p { padding: .4rem 0; }
 }
+
+/* R11 进度看板统计卡片与明细 */
+.board .stats-head { gap: 1.4rem; align-items: center; padding-bottom: .8rem; border-bottom: 1px solid #dae6df; }
+.board .stat-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(140px,100%),1fr)); gap: .75rem; margin: 1rem 0; }
+.board .stat-card { display: grid; gap: .35rem; justify-items: center; padding: 1rem .6rem; border: 1px solid #d8e4dc;
+  border-radius: 12px; background: #f4f8f5; cursor: pointer; }
+.board .stat-card:hover { background: #e7f2ea; }
+.board .stat-num { font-size: 1.8rem; font-weight: 700; color: #165b50; }
+.board .stat-label { font-size: .9rem; color: #526963; }
+.board .detail { border-top: 1px solid #dae6df; padding-top: 1rem; margin-top: 1rem; }
+.board .detail ul { margin: .5rem 0; padding-left: 1.2rem; }
+.board .detail li { padding: .3rem 0; }
