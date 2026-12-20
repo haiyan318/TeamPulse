@@ -463,4 +463,41 @@ class SecondFixTests {
         assertEquals("DISABLED", jdbc.queryForObject(
                 "SELECT status FROM rule_version WHERE id=?", String.class, c.ruleId()));
     }
+
+    @Test
+    void d13CancellationAfterCutoffKeepsCompletedTask() throws Exception {
+        var teacher = actor("TEACHER");
+        var c = seeded(teacher);
+        long taskId = jdbc.queryForObject(
+                "SELECT id FROM task WHERE project_id=?", Long.class, c.pid());
+        long evidenceId = jdbc.queryForObject(
+                "SELECT id FROM evidence WHERE task_id=?", Long.class, taskId);
+        // 仅对齐 seeded() 测试样本的初始版本。后续状态走实际接口。
+        jdbc.update("UPDATE task SET row_version=2 WHERE id=?", taskId);
+        String task = "/projects/" + c.pid() + "/teams/" + c.team()
+                + "/tasks/" + taskId;
+
+        call(teacher, "POST", task + "/reviews/reopen",
+                Map.of("taskRowVersion", 2, "reason", "复核成果"), 200);
+        call(teacher, "POST", task + "/reviews/decision",
+                Map.of("taskRowVersion", 3, "evidenceId", evidenceId,
+                        "approved", false, "comment", "退回补充"), 200);
+        call(teacher, "POST", task + "/status",
+                Map.of("rowVersion", 4, "target", "CANCELLED",
+                        "reason", "需求调整"), 200);
+
+        var g = make(teacher, c, "d13-after-cancel", CUTOFF);
+        String json = jdbc.queryForObject(
+                "SELECT facts_json FROM input_snapshot WHERE id=?",
+                String.class, g.at("/result/inputSnapshotId").asLong());
+        var fact = mapper.readTree(json).at("/tasks/0");
+        assertAll(
+                () -> assertEquals("DONE", fact.get("status").asString()),
+                () -> assertTrue(fact.get("completed").asBoolean()),
+                () -> assertEquals("DRAFT", g.at("/result/status").asString()),
+                () -> assertTrue(g.at("/result/refScore").isNumber()),
+                () -> assertEquals("VALID",
+                        item(g, "TASK_COMPLETION").get("state").asString())
+        );
+    }
 }

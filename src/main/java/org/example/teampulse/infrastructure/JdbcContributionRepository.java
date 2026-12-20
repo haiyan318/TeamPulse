@@ -339,7 +339,7 @@ class JdbcContributionRepository implements ContributionRepository {
             // D13：分工或状态历史缺失时来源不完整，VALID_RECORD 必须记缺失而不是按当前值出分。
             // 任务本身仍计入应评分对象（不得静默剔除），但完成性与按时性一律按"无法确认"处理。
             boolean sourceComplete = !assignmentMissing && !statusMissing && !versionMismatch;
-            out.add(new Contribution.TaskFact(taskId, r.name(), difficulty, ownerId, r.status(),
+            out.add(new Contribution.TaskFact(taskId, r.name(), difficulty, ownerId, statusAt.status(),
                     completed, onTime, due, plannedDue,
                     plan == null || plan.versionNo() == null ? null : "V" + plan.versionNo(),
                     sourceComplete, validRecords > 0, quality, String.join(";", notes)));
