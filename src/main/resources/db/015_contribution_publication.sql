@@ -10,8 +10,6 @@ CREATE TABLE IF NOT EXISTS result_publication (
     FOREIGN KEY (project_id) REFERENCES project(id),
     FOREIGN KEY (cycle_id) REFERENCES review_cycle(id),
     FOREIGN KEY (member_id) REFERENCES membership(id),
-    FOREIGN KEY (publisher_id) REFERENCES user_account(id)
+    FOREIGN KEY (publisher_id) REFERENCES user_account(id),
+    INDEX ix_publication_scope (project_id, cycle_id, member_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
-CREATE INDEX IF NOT EXISTS ix_publication_scope
-    ON result_publication(project_id, cycle_id, member_id);
