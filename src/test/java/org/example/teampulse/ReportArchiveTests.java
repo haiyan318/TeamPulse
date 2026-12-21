@@ -188,6 +188,14 @@ class ReportArchiveTests {
                 "title", "阶段报告", "dataRange", "一组", "requestKey", requestKey);
     }
 
+    Map<String, Object> reportBody(Ctx c, String requestKey, String start, String end) {
+        Map<String, Object> body = new HashMap<>(reportBody(c, requestKey));
+        body.put("reportType", "WEEKLY");
+        body.put("periodStart", start);
+        body.put("periodEnd", end);
+        return body;
+    }
+
     JsonNode awaitReport(Actor actor, Ctx c, String reportId) throws Exception {
         for (int i = 0; i < 100; i++) {
             var view = call(actor, "GET", "/projects/" + c.pid() + "/reports/" + reportId, null, 200);
@@ -295,9 +303,13 @@ class ReportArchiveTests {
         assertTrue(archived.get("archived").asBoolean());
         assertEquals("CLOSED", jdbc.queryForObject("SELECT status FROM project WHERE id=?", String.class, c.pid()));
 
-        // 归档后新写入口被拒绝，历史读取仍可用。
+        // D04：两个报告创建入口都拒绝归档后的写入，持久化引用数不变；历史读取仍可用。
+        long refsBefore = jdbc.queryForObject("SELECT COUNT(*) FROM report_reference", Long.class);
         rawCall(teacher, "POST", "/projects/" + c.pid() + "/reports",
                 reportBody(c, "after-archive-" + UUID.randomUUID()), 409);
+        rawCall(teacher, "POST", "/projects/" + c.pid() + "/contributions/reports?cycleId=" + c.cycleId()
+                + "&teamId=" + c.team(), null, 409);
+        assertEquals(refsBefore, jdbc.queryForObject("SELECT COUNT(*) FROM report_reference", Long.class));
         var mine = call(a, "GET", "/projects/" + c.pid() + "/contributions/me?cycleId=" + c.cycleId(), null, 200);
         assertEquals(v1, mine.get("resultId").asLong());
         rawCall(b, "POST", "/projects/" + c.pid() + "/archive/restore",
@@ -349,5 +361,120 @@ class ReportArchiveTests {
                 Map.of("reason", "缺文件时必须拒绝"), 409);
         assertEquals("ARCHIVE_INTEGRITY_FAILED", blocked.get("code").asString());
         assertEquals("ACTIVE", jdbc.queryForObject("SELECT status FROM project WHERE id=?", String.class, c.pid()));
+    }
+
+    @Test
+    void memberLeaveIsWrittenToUnifiedAudit() throws Exception {
+        var teacher = actor("TEACHER");
+        var a = actor("STUDENT");
+        var b = actor("STUDENT");
+        var c = fixture(teacher, a, b);
+        call(teacher, "POST", "/projects/" + c.pid() + "/teams/" + c.team() + "/members/" + c.m2() + "/leave",
+                Map.of("version", 1, "assignments", List.of()), 200);
+        var page = call(teacher, "GET", "/projects/" + c.pid() + "/audit?action=MEMBER_LEFT&pageNum=1&pageSize=20",
+                null, 200);
+        assertEquals(1, page.at("/items").size());
+        var item = page.at("/items/0");
+        assertEquals("MEMBERSHIP", item.get("objectType").asString());
+        assertEquals(c.m2(), item.get("objectId").asLong());
+        assertFalse(item.get("beforeJson").isNull());
+        assertFalse(item.get("afterJson").isNull());
+        // 离组后普通成员不能再读取该项目；教师仍能查询审计。
+        rawCall(b, "GET", "/projects/" + c.pid() + "/audit", null, 403);
+    }
+
+    @Test
+    void taskHandoverIsWrittenToUnifiedAudit() throws Exception {
+        var teacher = actor("TEACHER");
+        var a = actor("STUDENT");
+        var b = actor("STUDENT");
+        var c = fixture(teacher, a, b);
+        Map<String, Object> task = new HashMap<>(Map.of("name", "离组交接任务", "description", "D06",
+                "startDate", "2026-10-02", "dueDate", "2026-10-10", "priority", 2, "difficulty", 3,
+                "estHours", 4.0, "ownerId", c.m2(), "requestKey", UUID.randomUUID().toString()));
+        long taskId = call(teacher, "POST", "/projects/" + c.pid() + "/teams/" + c.team() + "/tasks",
+                task, 200).get("id").asLong();
+        var preview = call(teacher, "GET", "/projects/" + c.pid() + "/teams/" + c.team() + "/members/"
+                + c.m2() + "/handover", null, 200);
+        assertEquals(1, preview.get("tasks").size());
+        call(teacher, "POST", "/projects/" + c.pid() + "/teams/" + c.team() + "/members/" + c.m2() + "/leave",
+                Map.of("version", 1, "assignments", List.of(Map.of("taskId", taskId, "taskVersion", 1,
+                        "successorMemberId", c.m1()))), 200);
+        var page = call(teacher, "GET", "/projects/" + c.pid() + "/audit?action=TASK_HANDOVER&pageNum=1&pageSize=20",
+                null, 200);
+        assertEquals(1, page.at("/items").size());
+        assertEquals("TASK", page.at("/items/0/objectType").asString());
+        assertEquals(taskId, page.at("/items/0/objectId").asLong());
+        assertFalse(page.at("/items/0/beforeJson").isNull());
+        assertFalse(page.at("/items/0/afterJson").isNull());
+    }
+
+    @Test
+    void weeklyReportUsesPeriodEndStockAndFrozenProgress() throws Exception {
+        var teacher = actor("TEACHER");
+        var a = actor("STUDENT");
+        var b = actor("STUDENT");
+        var c = fixture(teacher, a, b);
+        String rk = "week-task-" + UUID.randomUUID();
+        long task = insertReturningId("""
+                INSERT INTO task(project_id,team_id,name,description,priority,difficulty,est_hours,
+                    start_date,due_date,owner_id,status,created_by,request_key,request_hash,created_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, c.pid(), c.team(), "跨周任务", "D03", 2, 3, 4.0,
+                java.sql.Date.valueOf("2026-12-18"), java.sql.Date.valueOf("2026-12-25"),
+                c.m1(), "DONE", teacher.id(), rk, "h" + rk, "2026-12-18 00:00:00");
+        jdbc.update("INSERT INTO task_assignment(task_id,member_id,is_main,revision,effective_at,operator_id,difficulty)"
+                + " VALUES (?,?,true,1,'2026-12-18 00:00:00',?,3)", task, c.m1(), teacher.id());
+        jdbc.update("INSERT INTO task_status_history(task_id,from_status,to_status,reason,operator_id,changed_at,row_version)"
+                + " VALUES (?,'NOT_STARTED','IN_PROGRESS','开始',?,'2026-12-18 09:00:00',1)", task, teacher.id());
+        jdbc.update("INSERT INTO task_status_history(task_id,from_status,to_status,reason,operator_id,changed_at,row_version)"
+                + " VALUES (?,'IN_PROGRESS','DONE','完成',?,'2026-12-21 10:00:00',2)", task, teacher.id());
+        long risk = insertReturningId("""
+                INSERT INTO risk_event(project_id,team_id,rule_version_id,risk_type,level,fingerprint,status,
+                    primary_task_id,affected_tasks_json,trigger_rule,evidence_json,suggestion,detected_at,updated_at,resolved_at)
+                VALUES (?,?,NULL,'OVERDUE','HIGH',?,'RESOLVED',?,?,?,?,?,?,?,?)
+                """, c.pid(), c.team(), "week-risk-" + UUID.randomUUID(), task, "[" + task + "]", "周报风险规则",
+                "{\"tag\":\"current\"}", "建议", "2026-12-18 08:00:00", "2026-12-22 09:00:00", "2026-12-22 09:00:00");
+        jdbc.update("""
+                INSERT INTO risk_event_history(risk_event_id,level,evidence_json,affected_tasks_json,recorded_at)
+                VALUES (?, 'HIGH', ?, ?, '2026-12-18 08:00:00')
+                """, risk, "{\"tag\":\"asof-1218\"}", "[" + task + "]");
+        jdbc.update("""
+                INSERT INTO risk_event_history(risk_event_id,level,evidence_json,affected_tasks_json,recorded_at)
+                VALUES (?, 'HIGH', ?, ?, '2026-12-22 09:00:00')
+                """, risk, "{\"tag\":\"asof-1222\"}", "[" + task + "]");
+
+        var lastWeek = call(teacher, "POST", "/projects/" + c.pid() + "/reports",
+                reportBody(c, "week-last-" + UUID.randomUUID(), "2026-12-14", "2026-12-20"), 200);
+        var lastWeekDone = awaitReport(teacher, c, lastWeek.get("reportId").asString());
+        assertEquals("SUCCEEDED", lastWeekDone.get("status").asString());
+        assertEquals(0, lastWeekDone.at("/content/progress/stock/counts/DONE").asInt());
+        assertEquals(1, lastWeekDone.at("/content/progress/stock/counts/IN_PROGRESS").asInt());
+        assertEquals(0, new BigDecimal(lastWeekDone.at("/content/progress/stock/completionRate").asString())
+                .compareTo(BigDecimal.ZERO));
+        assertEquals(1, lastWeekDone.at("/content/progress/activity/createdTasks").asInt());
+        assertEquals(1, lastWeekDone.at("/content/progress/activity/statusChangesTotal").asInt());
+        assertEquals(1, lastWeekDone.at("/content/risks/events").size());
+        assertEquals("OPEN", lastWeekDone.at("/content/risks/events/0/status").asString());
+        assertEquals("asof-1218", lastWeekDone.at("/content/risks/events/0/evidence/tag").asString());
+
+        var thisWeek = call(teacher, "POST", "/projects/" + c.pid() + "/reports",
+                reportBody(c, "week-this-" + UUID.randomUUID(), "2026-12-21", "2026-12-27"), 200);
+        var thisWeekDone = awaitReport(teacher, c, thisWeek.get("reportId").asString());
+        assertEquals(1, thisWeekDone.at("/content/progress/stock/counts/DONE").asInt());
+        assertEquals(0, thisWeekDone.at("/content/progress/stock/counts/IN_PROGRESS").asInt());
+        assertEquals(0, new BigDecimal(thisWeekDone.at("/content/progress/stock/completionRate").asString())
+                .compareTo(BigDecimal.valueOf(100)));
+        assertEquals(0, thisWeekDone.at("/content/progress/activity/createdTasks").asInt());
+        assertEquals(1, thisWeekDone.at("/content/progress/activity/byTargetStatus/DONE").asInt());
+        assertEquals(1, thisWeekDone.at("/content/risks/events").size());
+        assertEquals("RESOLVED", thisWeekDone.at("/content/risks/events/0/status").asString());
+        assertEquals("asof-1222", thisWeekDone.at("/content/risks/events/0/evidence/tag").asString());
+
+        // 旧周报生成后仍按原周期值重读，不回退到当前进度。
+        var reread = call(teacher, "GET", "/projects/" + c.pid() + "/reports/"
+                + lastWeek.get("reportId").asString(), null, 200);
+        assertEquals(0, reread.at("/content/progress/stock/counts/DONE").asInt());
+        assertEquals(1, reread.at("/content/progress/stock/counts/IN_PROGRESS").asInt());
     }
 }

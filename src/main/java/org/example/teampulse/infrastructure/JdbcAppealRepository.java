@@ -124,11 +124,12 @@ class JdbcAppealRepository implements AppealRepository {
     @Override
     public long insertEvidence(long appealId, Appeal.Evidence e) {
         return db.insert("""
-                INSERT INTO appeal_evidence(appeal_id,kind,title,content,link_url,storage_key,file_name,
-                    content_type,file_size,file_sha256,submitted_by,submitted_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
-                """, appealId, e.kind().name(), e.title(), e.content(), e.linkUrl(), e.storageKey(),
-                e.fileName(), e.contentType(), e.fileSize(), e.fileSha256(), e.submittedBy(), e.submittedAt());
+                INSERT INTO appeal_evidence(appeal_id,handle_id,kind,title,content,link_url,storage_key,
+                    file_name,content_type,file_size,file_sha256,submitted_by,submitted_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, appealId, e.handleId(), e.kind().name(), e.title(), e.content(), e.linkUrl(),
+                e.storageKey(), e.fileName(), e.contentType(), e.fileSize(), e.fileSha256(),
+                e.submittedBy(), e.submittedAt());
     }
 
     @Override
@@ -255,6 +256,7 @@ class JdbcAppealRepository implements AppealRepository {
 
     private Appeal.Evidence mapEvidence(ResultSet rs) throws SQLException {
         return new Appeal.Evidence(rs.getLong("id"), rs.getLong("appeal_id"),
+                rs.getObject("handle_id", Long.class),
                 Appeal.EvidenceKind.valueOf(rs.getString("kind")), rs.getString("title"), rs.getString("content"),
                 rs.getString("link_url"), rs.getString("storage_key"), rs.getString("file_name"),
                 rs.getString("content_type"), rs.getObject("file_size", Long.class), rs.getString("file_sha256"),

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ApiError, downloadFile, request, upload } from './auth'
 import './board.css'
 
@@ -16,9 +16,9 @@ type ResultSummary = {
   publishedAt: string | null, createdAt: string | null
 }
 type Evidence = {
-  id: number, kind: string, title: string, content: string | null, linkUrl: string | null,
-  fileName: string | null, contentType: string | null, fileSize: number | null,
-  submittedByName: string, submittedAt: string
+  id: number, handleId: number | null, kind: string, title: string, content: string | null,
+  linkUrl: string | null, fileName: string | null, contentType: string | null,
+  fileSize: number | null, submittedByName: string, submittedAt: string
 }
 type Handle = {
   id: number, action: string, fromStatus: string, toStatus: string, comment: string,
@@ -27,6 +27,13 @@ type Handle = {
 type Policy = {
   projectId: number, appealWindowDays: number, policyRef: string, contactName: string,
   contactEntry: string, updatedAt: string | null
+}
+type PriorAdjustment = {
+  indicatorCode: string, oldScore: number | null, newScore: number | null, reason: string
+}
+type PriorResolution = {
+  appealId: number, handleId: number | null, resultId: number | null, status: string,
+  reason: string, createdAt: string | null, adjustments: PriorAdjustment[]
 }
 type View = {
   id: number, projectId: number, cycleId: number, originalResultId: number, memberId: number,
@@ -37,8 +44,9 @@ type View = {
   publishedAppealResultId: number | null, originalResult: ResultSummary | null,
   latestAppealRevision: ResultSummary | null, publishedAppealResult: ResultSummary | null,
   policy: Policy, appealWindowOpen: boolean, appealWindowEndsAt: string | null,
-  evidence: Evidence[], handles: Handle[], canSupplement: boolean, canManage: boolean,
-  canDecide: boolean, currentWork: { resultId: number, versionNo: number, status: string, publishable: boolean } | null
+  evidence: Evidence[], handles: Handle[], priorResolutions: PriorResolution[],
+  canSupplement: boolean, canManage: boolean, canDecide: boolean,
+  currentWork: { resultId: number, versionNo: number, status: string, publishable: boolean } | null
 }
 
 const props = defineProps<{ projectId: number, projectName: string, teacher: boolean, accountId: number }>()
@@ -58,13 +66,31 @@ const createForm = ref({
   disputeType: 'OVERALL', indicatorCode: 'TASK_COMPLETION', reason: '',
   materialTitle: '原始材料', materialContent: ''
 })
-const addForm = ref({ comment: '', title: '补充材料', content: '', file: null as File | null })
-const infoForm = ref({ comment: '', requiredMaterials: '', dueAt: '' })
-const decisionForm = ref({
-  decision: 'ACCEPT', reason: '', indicatorCode: 'TASK_COMPLETION', newScore: null as number | null,
-  adjustmentReason: '', overrideAppealIds: '', rebase: false, dataCutoff: ''
+const blankAddForm = () => ({ comment: '', title: '补充材料', content: '', file: null as File | null })
+const blankInfoForm = () => ({ comment: '', requiredMaterials: '', dueAt: '' })
+const blankDecisionForm = (indicatorCode = 'TASK_COMPLETION') => ({
+  decision: 'ACCEPT', reason: '', indicatorCode, newScore: null as number | null,
+  adjustmentReason: '', overrideAppealIds: '', rebase: false, dataCutoff: '',
+  rebaseActions: {} as Record<string, string>
 })
+const addForm = ref(blankAddForm())
+const infoForm = ref(blankInfoForm())
+const decisionForm = ref(blankDecisionForm())
 const policyForm = ref({ appealWindowDays: 7, policyRef: '', contactName: '', contactEntry: '' })
+type WindowClosed = {
+  appealPolicy: { appealWindowDays: number, policyRef: string, contactName: string, contactEntry: string }
+  contactEntry: { name: string, entry: string }
+}
+const windowClosed = ref<WindowClosed | null>(null)
+const activePriorResolutions = computed(() =>
+  (selected.value?.priorResolutions || []).filter(r => r.status === 'ACTIVE'))
+
+/** D02：切换工单时按工单隔离处理表单，避免上一单分值/理由带入下一单。 */
+function resetAppealForms(indicatorCode?: string) {
+  addForm.value = blankAddForm()
+  infoForm.value = blankInfoForm()
+  decisionForm.value = blankDecisionForm(indicatorCode || 'TASK_COMPLETION')
+}
 
 const indicatorLabels: Record<string, string> = {
   TASK_COMPLETION: '任务完成', ONTIME_COMPLETION: '按时完成', VALID_RECORD: '有效记录',
@@ -83,10 +109,16 @@ async function run(action: () => Promise<void>) {
   if (busy.value) return
   busy.value = true
   error.value = notice.value = ''
+  windowClosed.value = null
   try { await action() }
   catch (e) {
     if (e instanceof ApiError && e.status === 401) emit('expired')
-    else error.value = e instanceof ApiError ? e.message : '操作失败，请重试'
+    else if (e instanceof ApiError && e.code === 'APPEAL_WINDOW_CLOSED') {
+      error.value = e.message
+      windowClosed.value = (e.data as WindowClosed | undefined) || null
+    } else {
+      error.value = e instanceof ApiError ? e.message : '操作失败，请重试'
+    }
   } finally { busy.value = false }
 }
 
@@ -119,8 +151,14 @@ async function loadAll() {
 }
 
 async function openAppeal(id: number) {
-  selected.value = await request<View>('/projects/' + props.projectId + '/appeals/' + id)
-  if (selected.value.indicatorCode) decisionForm.value.indicatorCode = selected.value.indicatorCode
+  const switching = selected.value?.id !== id
+  if (switching) {
+    selected.value = undefined
+    resetAppealForms()
+  }
+  const view = await request<View>('/projects/' + props.projectId + '/appeals/' + id)
+  selected.value = view
+  if (switching) resetAppealForms(view.indicatorCode || undefined)
 }
 
 function createAppeal() {
@@ -137,6 +175,7 @@ function createAppeal() {
       reason: createForm.value.reason.trim(), materials, requestKey: crypto.randomUUID()
     })
     selected.value = created
+    resetAppealForms(created.indicatorCode || undefined)
     notice.value = created.id ? '申诉已提交' : '已打开同一争议的原工单'
     createForm.value.reason = ''
     createForm.value.materialContent = ''
@@ -214,12 +253,26 @@ function decide() {
       body.expectedBaseResultId = current.currentWork.resultId
       body.overrideAppealIds = overrides
       body.rebase = decisionForm.value.rebase
+      if (decisionForm.value.rebase) {
+        const prior = current.priorResolutions.filter(r => r.status === 'ACTIVE')
+        const decisions = prior.map(r => ({
+          appealId: r.appealId,
+          decision: decisionForm.value.rebaseActions[String(r.appealId)] || ''
+        }))
+        if (decisions.some(d => !d.decision)) {
+          error.value = 'REBASE 必须逐条确认继承、撤销或取代'
+          return
+        }
+        body.rebaseDecisions = decisions
+      }
       if (decisionForm.value.rebase && decisionForm.value.dataCutoff) {
         body.dataCutoff = decisionForm.value.dataCutoff.replace('T', ' ') + ':00'
       }
     }
-    selected.value = await request<View>('/projects/' + props.projectId + '/appeals/' + current.id + '/decision',
+    const updated = await request<View>('/projects/' + props.projectId + '/appeals/' + current.id + '/decision',
       'POST', body)
+    selected.value = updated
+    resetAppealForms(updated.indicatorCode || undefined)
     notice.value = accept ? '申诉已接受，已生成新的贡献草稿，请另行发布' : '申诉已驳回，原发布结果保持不变'
     await refresh()
   })
@@ -264,6 +317,13 @@ onUnmounted(() => dialog.value?.close())
     </div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+    <div v-if="windowClosed" class="sheet">
+      <h3>本次申诉已超过课程窗口</h3>
+      <p>课程规则：{{ windowClosed.appealPolicy.policyRef }} · 窗口 {{ windowClosed.appealPolicy.appealWindowDays }} 天</p>
+      <p>课程联系人：{{ windowClosed.appealPolicy.contactName }} · {{ windowClosed.appealPolicy.contactEntry }}</p>
+      <p>公开联系入口：{{ windowClosed.contactEntry.name }} · {{ windowClosed.contactEntry.entry }}</p>
+      <p class="notice">本次没有新增工单；如已有同一争议，可在上方工单列表打开原工单。</p>
+    </div>
 
     <div class="row controls">
       <label>评价周期
@@ -358,6 +418,7 @@ onUnmounted(() => dialog.value?.close())
         <ul>
           <li v-for="e in selected.evidence" :key="e.id">
             [{{ e.kind }}] {{ e.title }} · {{ e.submittedByName }} · {{ e.submittedAt }}
+            <span class="badge muted">{{ e.handleId ? '补证记录 #' + e.handleId : '初始材料' }}</span>
             <span v-if="e.content"> · {{ e.content }}</span>
             <a v-if="e.linkUrl" :href="e.linkUrl" target="_blank" rel="noreferrer">打开链接</a>
             <button v-if="e.kind === 'FILE'" class="link" :disabled="busy" @click="download(e)">下载 {{ e.fileName }}</button>
@@ -418,9 +479,29 @@ onUnmounted(() => dialog.value?.close())
             <label>修正理由<input v-model.trim="decisionForm.adjustmentReason" maxlength="255"></label>
           </div>
           <div class="row controls">
-            <label>取代的旧工单 ID（逗号分隔）<input v-model.trim="decisionForm.overrideAppealIds" placeholder="如 12,15"></label>
+            <label v-if="!decisionForm.rebase">取代的旧工单 ID（逗号分隔）<input v-model.trim="decisionForm.overrideAppealIds" placeholder="如 12,15"></label>
             <label class="row"><input v-model="decisionForm.rebase" type="checkbox"> 用新截止时点重新冻结事实（REBASE）</label>
             <label>新截止时间<input v-model="decisionForm.dataCutoff" type="datetime-local"></label>
+          </div>
+          <div v-if="decisionForm.rebase && activePriorResolutions.length" class="sheet">
+            <h3>REBASE 既往结论逐条确认</h3>
+            <p class="notice">每条生效结论都必须选择继承、撤销或调整/取代；选择调整/取代时，请在上方同时填写该指标的新分值。</p>
+            <div v-for="r in activePriorResolutions" :key="r.appealId" class="row">
+              <span>
+                工单 #{{ r.appealId }} · 处理记录 #{{ r.handleId ?? '—' }} ·
+                <template v-for="(a, i) in r.adjustments" :key="a.indicatorCode">
+                  {{ i ? '；' : '' }}{{ indicatorLabels[a.indicatorCode] || a.indicatorCode }}：
+                  {{ a.oldScore ?? '—' }} → {{ a.newScore ?? '—' }}（{{ a.reason || '—' }}）
+                </template>
+                · {{ r.reason }}
+              </span>
+              <select v-model="decisionForm.rebaseActions[String(r.appealId)]">
+                <option value="">请选择处置</option>
+                <option value="INHERIT">继承</option>
+                <option value="REVOKE">撤销</option>
+                <option value="OVERRIDE">调整/取代</option>
+              </select>
+            </div>
           </div>
         </template>
         <button class="primary" :disabled="busy">提交裁决</button>

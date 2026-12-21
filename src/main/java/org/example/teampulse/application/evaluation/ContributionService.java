@@ -18,6 +18,7 @@ import org.example.teampulse.repository.AppealRepository;
 import org.example.teampulse.repository.ContributionRepository;
 import org.example.teampulse.repository.MembershipRepository;
 import org.example.teampulse.repository.PeerReviewRepository;
+import org.example.teampulse.repository.ProjectRepository;
 import org.example.teampulse.repository.ResultRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -40,13 +41,14 @@ public class ContributionService {
     private final PeerReviewRepository reviews;
     private final ResultRepository results;
     private final AppealRepository appeals;
+    private final ProjectRepository projects;
     private final ReportRegistry reports;
     private final JsonMapper mapper;
     private final AuditRecorder audit;
 
     public ContributionService(ProjectService projectService, ContributionRepository repo,
                                MembershipRepository memberships, PeerReviewRepository reviews,
-                               ResultRepository results, AppealRepository appeals,
+                               ResultRepository results, AppealRepository appeals, ProjectRepository projects,
                                ReportRegistry reports, JsonMapper mapper, AuditRecorder audit) {
         this.projectService = projectService;
         this.repo = repo;
@@ -54,6 +56,7 @@ public class ContributionService {
         this.reviews = reviews;
         this.results = results;
         this.appeals = appeals;
+        this.projects = projects;
         this.reports = reports;
         this.mapper = mapper;
         this.audit = audit;
@@ -376,6 +379,12 @@ public class ContributionService {
      */
     @Transactional
     public Contribution.FixedReference createReport(AccountProfile actor, long projectId, long cycleId, Long teamId) {
+        // D04：原有 /contributions/reports 入口也必须与 /reports 一致，归档/关闭后不得新增报告引用。
+        var project = projects.project(projectId, true).orElseThrow(CollaborationException::denied);
+        projectService.detail(actor, projectId);
+        if (!project.isEditable()) {
+            throw new CollaborationException(Code.PROJECT_CLOSED, "项目已关闭，不能生成新报告引用");
+        }
         if (actor.role() != org.example.teampulse.domain.UserAccount.Role.TEACHER) {
             if (teamId == null) throw denied();
             boolean leader = memberships.teams(projectId, actor.id(), 0, 100).stream()
@@ -450,7 +459,8 @@ public class ContributionService {
                                                    long memberId, long baseResultId, long appealId,
                                                    String reason, List<Appeal.Adjustment> adjustments,
                                                    List<Long> overrideAppealIds, boolean rebase,
-                                                   String dataCutoff) {
+                                                   String dataCutoff, List<Appeal.RebaseDecision> rebaseDecisions,
+                                                   long handleId) {
         check(actor.role() == org.example.teampulse.domain.UserAccount.Role.TEACHER, "仅授权教师可生成申诉修正版");
         var base = results.result(baseResultId).orElseThrow(CollaborationException::denied);
         check(base.projectId() == projectId && base.cycleId() == cycleId && base.memberId() == memberId,
@@ -463,7 +473,13 @@ public class ContributionService {
         List<Appeal.Adjustment> current = normalizeAdjustments(adjustments);
         List<Map<String, Object>> resolutions = resolutions(baseResultId);
         Set<Long> overrides = overrideAppealIds == null ? Set.of() : new LinkedHashSet<>(overrideAppealIds);
-        resolveConflicts(resolutions, current, overrides, appealId, actor.id());
+        List<Appeal.RebaseDecision> decisions = normalizeRebaseDecisions(rebaseDecisions);
+        if (rebase) {
+            prepareRebaseDecisions(resolutions, current, decisions, appealId, handleId, actor.id());
+        } else {
+            check(decisions.isEmpty(), "仅 REBASE 可提交继承、撤销或调整/取代决定");
+            resolveConflicts(resolutions, current, overrides, appealId, actor.id(), handleId);
+        }
 
         long snapshotId = base.inputSnapshotId();
         String mode = rebase ? "REBASE" : "DELTA";
@@ -486,12 +502,8 @@ public class ContributionService {
             Contribution.Facts facts = mapper.readValue(factsJson, new TypeReference<Contribution.Facts>() {});
             ContributionCalculator.Outcome outcome = ContributionCalculator.calculate(facts, rule.weights());
             baseScores = scoresFromOutcome(outcome, rule);
-            // 重新冻结事实后用新事实重算；既往已接受结论仍需逐条继承，否则会被新快照静默撤销。
-            Set<String> adjustedNow = current.stream().map(Appeal.Adjustment::indicatorCode)
-                    .collect(java.util.stream.Collectors.toSet());
-            List<Appeal.Adjustment> inherited = activeAdjustments(resolutions).stream()
-                    .filter(a -> !adjustedNow.contains(a.indicatorCode())).toList();
-            baseScores = applyAdjustments(baseScores, inherited, rule);
+            // 只有本次明确确认 INHERIT 的旧结论会重新叠加；撤销和取代的旧结论不进入新事实。
+            baseScores = applyAdjustments(baseScores, activeAdjustments(resolutions), rule);
         } else {
             baseScores = results.scores(baseResultId);
         }
@@ -521,6 +533,7 @@ public class ContributionService {
         }
         Map<String, Object> resolution = new LinkedHashMap<>();
         resolution.put("appealId", appealId);
+        resolution.put("handleId", handleId);
         resolution.put("status", "ACTIVE");
         resolution.put("resultId", resultId);
         resolution.put("operatorId", actor.id());
@@ -530,11 +543,16 @@ public class ContributionService {
         resolutions.add(resolution);
         Map<String, Object> delta = new LinkedHashMap<>();
         delta.put("mode", mode);
+        delta.put("handleId", handleId);
         delta.put("baseResultId", baseResultId);
         delta.put("newResultId", resultId);
         delta.put("originAppealId", appealId);
         delta.put("snapshotId", snapshotId);
         delta.put("adjustments", diff);
+        if (rebase) {
+            delta.put("rebaseDecisions", decisions.stream().map(d -> Map.of("appealId", d.appealId(),
+                    "decision", d.decision().toUpperCase())).toList());
+        }
         delta.put("appealResolutions", resolutions);
         results.saveRevision(resultId, baseResultId, mode, appealId, actor.id(), reason,
                 mapper.writeValueAsString(delta), at);
@@ -650,7 +668,7 @@ public class ContributionService {
      * 否则返回 APPEAL_RESOLUTION_CONFLICT，避免教师无意覆盖历史裁决。
      */
     private void resolveConflicts(List<Map<String, Object>> resolutions, List<Appeal.Adjustment> current,
-                                  Set<Long> overrides, long appealId, long operatorId) {
+                                  Set<Long> overrides, long appealId, long operatorId, long handleId) {
         for (Map<String, Object> res : resolutions) {
             if (!"ACTIVE".equals(String.valueOf(res.get("status")))) continue;
             long priorAppealId = res.get("appealId") == null ? 0 : ((Number) res.get("appealId")).longValue();
@@ -676,10 +694,142 @@ public class ContributionService {
                     }
                     res.put("status", "SUPERSEDED");
                     res.put("supersededByAppealId", appealId);
+                    res.put("supersededByHandleId", handleId);
                     res.put("supersededByOperatorId", operatorId);
                     res.put("supersededReason", "后续申诉裁决显式取代");
                 }
             }
+        }
+    }
+
+    /** REBASE 必须对每条生效旧结论明确选择继承、撤销或调整/取代；未确认不能自动继承。 */
+    private void prepareRebaseDecisions(List<Map<String, Object>> resolutions, List<Appeal.Adjustment> current,
+                                        List<Appeal.RebaseDecision> decisions, long appealId,
+                                        long handleId, long operatorId) {
+        Map<Long, String> byAppeal = new LinkedHashMap<>();
+        for (Appeal.RebaseDecision d : decisions) {
+            byAppeal.put(d.appealId(), d.decision());
+        }
+        Set<Long> active = new LinkedHashSet<>();
+        for (Map<String, Object> res : resolutions) {
+            if (!"ACTIVE".equals(String.valueOf(res.get("status")))) continue;
+            long priorAppealId = res.get("appealId") == null ? 0 : ((Number) res.get("appealId")).longValue();
+            if (priorAppealId != appealId) active.add(priorAppealId);
+        }
+        Set<Long> missing = new LinkedHashSet<>(active);
+        missing.removeAll(byAppeal.keySet());
+        if (!missing.isEmpty()) {
+            throw new CollaborationException(Code.UNPROCESSABLE, "REBASE_CONFIRMATIONS_REQUIRED",
+                    "REBASE 必须对每条既往生效结论选择继承、撤销或调整/取代", Map.of(
+                    "requiredAppealIds", missing, "allowedDecisions", List.of("INHERIT", "REVOKE", "OVERRIDE")));
+        }
+        Set<Long> unknown = new LinkedHashSet<>(byAppeal.keySet());
+        unknown.removeAll(active);
+        if (!unknown.isEmpty()) {
+            throw new CollaborationException(Code.INVALID_INPUT, "REBASE_UNKNOWN_APPEAL",
+                    "提交了不存在或已失效的申诉工单决定", Map.of("appealIds", unknown));
+        }
+        Set<String> currentCodes = current.stream().map(Appeal.Adjustment::indicatorCode)
+                .collect(java.util.stream.Collectors.toSet());
+        for (Map<String, Object> res : resolutions) {
+            if (!"ACTIVE".equals(String.valueOf(res.get("status")))) continue;
+            long priorAppealId = res.get("appealId") == null ? 0 : ((Number) res.get("appealId")).longValue();
+            if (priorAppealId == appealId) continue;
+            String decision = byAppeal.get(priorAppealId);
+            Set<String> priorCodes = resolutionIndicators(res);
+            boolean overlap = priorCodes.stream().anyMatch(currentCodes::contains);
+            if ("INHERIT".equals(decision)) {
+                if (overlap) throw resolutionConflict("继承的旧结论不能同时被本次分项调整覆盖", ResolveDetail.of(priorAppealId, priorCodes));
+                res.put("confirmedByHandleId", handleId);
+                res.put("confirmedByOperatorId", operatorId);
+            } else if ("REVOKE".equals(decision)) {
+                if (overlap) throw resolutionConflict("撤销的旧结论不能同时被本次分项调整覆盖", ResolveDetail.of(priorAppealId, priorCodes));
+                res.put("status", "REVOKED");
+                res.put("revokedByAppealId", appealId);
+                res.put("revokedByHandleId", handleId);
+                res.put("revokedByOperatorId", operatorId);
+                res.put("revokedReason", "后续 REBASE 裁决显式撤销");
+            } else if ("OVERRIDE".equals(decision)) {
+                if (!currentCodes.containsAll(priorCodes)) {
+                    throw resolutionConflict("调整/取代旧结论时必须同时提交其全部指标的本次调整", ResolveDetail.of(priorAppealId, priorCodes));
+                }
+                res.put("status", "SUPERSEDED");
+                res.put("supersededByAppealId", appealId);
+                res.put("supersededByHandleId", handleId);
+                res.put("supersededByOperatorId", operatorId);
+                res.put("supersededReason", "后续 REBASE 裁决显式取代");
+            }
+        }
+    }
+
+    private record ResolveDetail(long appealId, Set<String> indicatorCodes) {
+        static ResolveDetail of(long appealId, Set<String> codes) {
+            return new ResolveDetail(appealId, codes);
+        }
+    }
+
+    private static CollaborationException resolutionConflict(String message, ResolveDetail detail) {
+        return new CollaborationException(Code.UNPROCESSABLE, "APPEAL_RESOLUTION_CONFLICT", message,
+                Map.of("conflictingAppealId", detail.appealId(), "indicatorCodes", detail.indicatorCodes()));
+    }
+
+    private Set<String> resolutionIndicators(Map<String, Object> resolution) {
+        Set<String> out = new LinkedHashSet<>();
+        Object raw = resolution.get("adjustments");
+        if (!(raw instanceof List<?> list)) return out;
+        for (Object o : list) {
+            if (o instanceof Map<?, ?> m) out.add(String.valueOf(m.get("indicatorCode")));
+        }
+        return out;
+    }
+
+    private List<Appeal.RebaseDecision> normalizeRebaseDecisions(List<Appeal.RebaseDecision> raw) {
+        if (raw == null) return List.of();
+        Set<Long> seen = new LinkedHashSet<>();
+        List<Appeal.RebaseDecision> out = new ArrayList<>();
+        for (Appeal.RebaseDecision d : raw) {
+            check(d != null && d.appealId() != null && d.appealId() > 0, "继承/撤销/取代决定缺少工单标识");
+            check(seen.add(d.appealId()), "同一工单不能重复提交继承/撤销/取代决定");
+            String value = d.decision() == null ? "" : d.decision().strip().toUpperCase();
+            check(Set.of("INHERIT", "REVOKE", "OVERRIDE").contains(value),
+                    "决定只能为 INHERIT、REVOKE 或 OVERRIDE");
+            out.add(new Appeal.RebaseDecision(d.appealId(), value));
+        }
+        return out;
+    }
+
+    /** 当前工作版累计结论，供申诉详情页让教师逐条确认。 */
+    public List<Appeal.PriorResolution> currentAppealResolutions(long projectId, long cycleId, long memberId) {
+        var scope = results.scope(projectId, cycleId, memberId);
+        if (scope.currentWorkResultId() == null) return List.of();
+        List<Appeal.PriorResolution> out = new ArrayList<>();
+        for (Map<String, Object> r : resolutions(scope.currentWorkResultId())) {
+            List<Appeal.PriorAdjustment> adjustments = new ArrayList<>();
+            Object raw = r.get("adjustments");
+            if (raw instanceof List<?> list) {
+                for (Object o : list) {
+                    if (!(o instanceof Map<?, ?> m)) continue;
+                    adjustments.add(new Appeal.PriorAdjustment(String.valueOf(m.get("indicatorCode")),
+                            decimalOrNull(m.get("oldScore")), decimalOrNull(m.get("newScore")),
+                            m.get("reason") == null ? "" : String.valueOf(m.get("reason"))));
+                }
+            }
+            out.add(new Appeal.PriorResolution(
+                    r.get("appealId") == null ? 0 : ((Number) r.get("appealId")).longValue(),
+                    r.get("handleId") == null ? null : ((Number) r.get("handleId")).longValue(),
+                    r.get("resultId") == null ? null : ((Number) r.get("resultId")).longValue(),
+                    String.valueOf(r.get("status")), String.valueOf(r.get("reason")),
+                    r.get("createdAt") == null ? null : String.valueOf(r.get("createdAt")), adjustments));
+        }
+        return out;
+    }
+
+    private static BigDecimal decimalOrNull(Object value) {
+        if (value == null) return null;
+        try {
+            return new BigDecimal(String.valueOf(value));
+        } catch (Exception e) {
+            return null;
         }
     }
 

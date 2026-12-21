@@ -54,26 +54,6 @@ CREATE TABLE IF NOT EXISTS appeal (
     INDEX ix_appeal_status (project_id, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE TABLE IF NOT EXISTS appeal_evidence (
-    id BIGINT AUTO_INCREMENT PRIMARY KEY,
-    appeal_id BIGINT NOT NULL,
-    kind VARCHAR(8) NOT NULL,
-    title VARCHAR(128) NOT NULL,
-    content TEXT NULL,
-    link_url VARCHAR(512) NULL,
-    storage_key VARCHAR(255) NULL,
-    file_name VARCHAR(255) NULL,
-    content_type VARCHAR(128) NULL,
-    file_size BIGINT NULL,
-    file_sha256 CHAR(64) NULL,
-    submitted_by BIGINT NOT NULL,
-    submitted_at DATETIME(6) NOT NULL,
-    CHECK (kind IN ('TEXT','LINK','FILE')),
-    FOREIGN KEY (appeal_id) REFERENCES appeal(id),
-    FOREIGN KEY (submitted_by) REFERENCES user_account(id),
-    INDEX ix_appeal_evidence (appeal_id, id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
 CREATE TABLE IF NOT EXISTS appeal_handle (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
     appeal_id BIGINT NOT NULL,
@@ -91,4 +71,26 @@ CREATE TABLE IF NOT EXISTS appeal_handle (
     FOREIGN KEY (appeal_id) REFERENCES appeal(id),
     FOREIGN KEY (operator_id) REFERENCES user_account(id),
     INDEX ix_appeal_handle (appeal_id, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS appeal_evidence (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    appeal_id BIGINT NOT NULL,
+    handle_id BIGINT NULL,
+    kind VARCHAR(8) NOT NULL,
+    title VARCHAR(128) NOT NULL,
+    content TEXT NULL,
+    link_url VARCHAR(512) NULL,
+    storage_key VARCHAR(255) NULL,
+    file_name VARCHAR(255) NULL,
+    content_type VARCHAR(128) NULL,
+    file_size BIGINT NULL,
+    file_sha256 CHAR(64) NULL,
+    submitted_by BIGINT NOT NULL,
+    submitted_at DATETIME(6) NOT NULL,
+    CHECK (kind IN ('TEXT','LINK','FILE')),
+    FOREIGN KEY (appeal_id) REFERENCES appeal(id),
+    FOREIGN KEY (handle_id) REFERENCES appeal_handle(id),
+    FOREIGN KEY (submitted_by) REFERENCES user_account(id),
+    INDEX ix_appeal_evidence (appeal_id, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

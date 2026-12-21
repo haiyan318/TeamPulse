@@ -20,8 +20,6 @@ import org.example.teampulse.application.collaboration.ProjectService;
 import org.example.teampulse.application.evaluation.ContributionService;
 import org.example.teampulse.application.evaluation.Hash;
 import org.example.teampulse.application.evaluation.ReportRegistry;
-import org.example.teampulse.application.monitoring.DashboardService;
-import org.example.teampulse.application.monitoring.RiskService;
 import org.example.teampulse.domain.Contribution;
 import org.example.teampulse.domain.Membership;
 import org.example.teampulse.domain.Report;
@@ -31,6 +29,7 @@ import org.example.teampulse.repository.FileStorage;
 import org.example.teampulse.repository.MembershipRepository;
 import org.example.teampulse.repository.ProjectRepository;
 import org.example.teampulse.repository.ReportRepository;
+import org.example.teampulse.repository.ReportSnapshotRepository;
 import org.example.teampulse.repository.ResultRepository;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -56,8 +55,7 @@ public class ReportService {
     private final ContributionService contributions;
     private final ReportRegistry registry;
     private final ReportRepository reports;
-    private final DashboardService dashboards;
-    private final RiskService risks;
+    private final ReportSnapshotRepository snapshots;
     private final FileStorage files;
     private final JsonMapper mapper;
     private final AuditRecorder audit;
@@ -66,9 +64,9 @@ public class ReportService {
     public ReportService(ProjectService projectService, ProjectRepository projects,
                          MembershipRepository memberships, ResultRepository results,
                          ContributionService contributions, ReportRegistry registry,
-                         ReportRepository reports, DashboardService dashboards,
-                         RiskService risks, FileStorage files, JsonMapper mapper,
-                         AuditRecorder audit, @Qualifier("applicationTaskExecutor") TaskExecutor executor) {
+                         ReportRepository reports, ReportSnapshotRepository snapshots,
+                         FileStorage files, JsonMapper mapper, AuditRecorder audit,
+                         @Qualifier("applicationTaskExecutor") TaskExecutor executor) {
         this.projectService = projectService;
         this.projects = projects;
         this.memberships = memberships;
@@ -76,8 +74,7 @@ public class ReportService {
         this.contributions = contributions;
         this.registry = registry;
         this.reports = reports;
-        this.dashboards = dashboards;
-        this.risks = risks;
+        this.snapshots = snapshots;
         this.files = files;
         this.mapper = mapper;
         this.audit = audit;
@@ -125,8 +122,10 @@ public class ReportService {
         }
 
         Contribution.FixedReference ref = contributions.createReport(actor, projectId, input.cycleId(), teamId);
-        var progress = dashboards.overview(actor, projectId, teamId, false);
-        var risk = risks.scanAndList(actor, projectId, teamId, null, null, null, false);
+        LocalDateTime periodStartAt = input.periodStart().atStartOfDay();
+        LocalDateTime periodEndAt = input.periodEnd().atTime(23, 59, 59, 999_999_000);
+        var progress = snapshots.progress(projectId, teamId, periodStartAt, periodEndAt);
+        var risk = snapshots.risks(projectId, teamId, periodEndAt);
         var stored = registry.find(ref.reportId()).orElseThrow(CollaborationException::denied);
         Map<String, Object> content = new LinkedHashMap<>();
         content.put("title", title);
@@ -274,10 +273,10 @@ public class ReportService {
                 .append(" · 聚合版本：").append(escape(stored.reference().aggregationVersion())).append("</p>");
         try {
             JsonNode content = mapper.readTree(job.reportPayloadJson());
-            html.append("<h2>进度与任务</h2><pre>").append(escape(pretty(content.get("progress")))).append("</pre>");
-            html.append("<h2>风险与缺项</h2><pre>").append(escape(pretty(content.get("risks")))).append("</pre>");
-            html.append("<h2>固定引用（原范围与逐人结果版本）</h2><pre>")
-                    .append(escape(pretty(content.get("fixedReference")))).append("</pre>");
+            appendProgress(html, content.get("progress"));
+            appendRisks(html, content.get("risks"));
+            html.append("<h2>固定引用（原范围与逐人结果版本）</h2><details><summary>查看固定引用 JSON</summary><pre>")
+                    .append(escape(pretty(content.get("fixedReference")))).append("</pre></details>");
         } catch (RuntimeException e) {
             html.append("<p>报告取数依据解析失败，仅保留已固化的固定引用。</p>");
         }
@@ -285,14 +284,121 @@ public class ReportService {
         return html.toString();
     }
 
+    private void appendProgress(StringBuilder html, JsonNode progress) {
+        html.append("<h2>进度</h2>");
+        if (progress == null || progress.isNull()) {
+            html.append("<p>本报告没有进度数据。</p>");
+            return;
+        }
+        JsonNode basis = progress.get("basis");
+        JsonNode stock = progress.get("stock");
+        JsonNode activity = progress.get("activity");
+        html.append("<p class=\"muted\">统计期间：").append(escape(text(basis, "periodStart")))
+                .append(" 至 ").append(escape(text(basis, "periodEnd")))
+                .append("；存量口径：").append(escape(text(basis, "stockDefinition")))
+                .append("；发生量口径：").append(escape(text(basis, "activityDefinition"))).append("</p>");
+        String[] codes = {"NOT_STARTED", "IN_PROGRESS", "REVIEWING", "DONE", "PAUSED", "CANCELLED"};
+        String[] labels = {"未开始", "进行中", "待审核", "已完成", "已暂停", "已取消"};
+        html.append("<h3>期末存量</h3><table><thead><tr>");
+        for (String label : labels) html.append("<th>").append(label).append("</th>");
+        html.append("</tr></thead><tbody><tr>");
+        for (String code : codes) {
+            html.append("<td>").append(stock == null ? 0 : intValue(stock.get("counts"), code)).append("</td>");
+        }
+        html.append("</tr></tbody></table>");
+        if (stock != null) {
+            html.append("<p>有效任务 ").append(stock.get("activeTotal").asInt())
+                    .append(" · 已完成 ").append(stock.get("doneCount").asInt())
+                    .append(" · 已取消 ").append(stock.get("cancelledCount").asInt())
+                    .append(" · 完成率 ").append(stock.get("completionRate").isNull() ? "不适用"
+                            : stock.get("completionRate").asString() + "%").append("</p>");
+            JsonNode tasks = stock.get("tasks");
+            if (tasks != null && tasks.isArray() && !tasks.isEmpty()) {
+                html.append("<table><thead><tr><th>任务</th><th>小组</th><th>期末状态</th><th>负责人</th><th>截止日</th></tr></thead><tbody>");
+                for (JsonNode t : tasks) {
+                    html.append("<tr><td>").append(escape(text(t, "name"))).append("</td><td>")
+                            .append(escape(text(t, "teamName"))).append("</td><td>")
+                            .append(escape(text(t, "status"))).append("</td><td>")
+                            .append(escape(text(t, "ownerName"))).append("</td><td>")
+                            .append(escape(text(t, "dueDate"))).append("</td></tr>");
+                }
+                html.append("</tbody></table>");
+            }
+        }
+        html.append("<h3>期间发生量</h3>");
+        if (activity != null) {
+            html.append("<p>期间新建任务 ").append(activity.get("createdTasks").asInt())
+                    .append(" · 状态流转 ").append(activity.get("statusChangesTotal").asInt()).append("</p>");
+            JsonNode by = activity.get("byTargetStatus");
+            if (by != null) {
+                html.append("<p>按目标状态：");
+                for (String code : codes) {
+                    JsonNode value = by.get(code);
+                    html.append(escape(code)).append("=").append(value == null ? 0 : value.asInt()).append(" ");
+                }
+                html.append("</p>");
+            }
+        }
+        appendHints(html, progress.get("dataHints"));
+        html.append("<details><summary>进度 JSON 依据</summary><pre>")
+                .append(escape(pretty(progress))).append("</pre></details>");
+    }
+
+    private void appendRisks(StringBuilder html, JsonNode risks) {
+        html.append("<h2>风险</h2>");
+        if (risks == null || risks.isNull()) {
+            html.append("<p>本报告没有风险数据。</p>");
+            return;
+        }
+        JsonNode events = risks.get("events");
+        if (events == null || events.isArray() && events.isEmpty()) {
+            html.append("<p>统计截止时暂无已登记风险事件。</p>");
+        } else {
+            html.append("<table><thead><tr><th>类型</th><th>等级</th><th>期末状态</th><th>触发规则</th><th>发现时间</th><th>证据快照</th></tr></thead><tbody>");
+            for (JsonNode e : events) {
+                html.append("<tr><td>").append(escape(text(e, "riskType"))).append("</td><td>")
+                        .append(escape(text(e, "level"))).append("</td><td>")
+                        .append(escape(text(e, "status"))).append("</td><td>")
+                        .append(escape(text(e, "triggerRule"))).append("</td><td>")
+                        .append(escape(text(e, "detectedAt"))).append("</td><td>")
+                        .append(escape(pretty(e.get("evidence")))).append("</td></tr>");
+            }
+            html.append("</tbody></table>");
+        }
+        appendHints(html, risks.get("dataHints"));
+        html.append("<details><summary>风险 JSON 依据</summary><pre>")
+                .append(escape(pretty(risks))).append("</pre></details>");
+    }
+
+    private void appendHints(StringBuilder html, JsonNode hints) {
+        if (hints == null || !hints.isArray() || hints.isEmpty()) return;
+        html.append("<ul>");
+        for (JsonNode h : hints) html.append("<li>").append(escape(h.asString())).append("</li>");
+        html.append("</ul>");
+    }
+
+    private static int intValue(JsonNode counts, String key) {
+        if (counts == null) return 0;
+        JsonNode v = counts.get(key);
+        return v == null || v.isNull() ? 0 : v.asInt();
+    }
+
+    private static String text(JsonNode node, String field) {
+        if (node == null) return "";
+        JsonNode v = node.get(field);
+        return v == null || v.isNull() ? "" : v.asString();
+    }
+
     // ==================== 授权与展示 ====================
 
     private void authorizeRead(AccountProfile actor, long projectId, Report.Job job) {
         projectService.detail(actor, projectId);
-        if (actor.role() == UserAccount.Role.TEACHER) return;
-        if (job.teamId() == null) throw denied();
-        boolean leader = ledTeams(projectId, actor.id()).stream().anyMatch(t -> t.id() == job.teamId());
-        if (!leader) throw denied();
+        if (actor.role() != UserAccount.Role.TEACHER) {
+            if (job.teamId() == null) throw denied();
+            boolean leader = ledTeams(projectId, actor.id()).stream().anyMatch(t -> t.id() == job.teamId());
+            if (!leader) throw denied();
+        }
+        // 教师与组长都必须逐版本复核；不能只凭项目访问权返回固定引用。
         var stored = registry.find(job.reportId()).orElseThrow(CollaborationException::denied);
         for (Contribution.MemberResult mr : stored.reference().results()) {
             var r = results.result(mr.resultId()).orElseThrow(CollaborationException::denied);

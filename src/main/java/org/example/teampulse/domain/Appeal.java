@@ -37,7 +37,7 @@ public final class Appeal {
 
     /** 不可变证据；FILE 类型由文件存储保存，其他类型仅保存文本或链接。 */
     public record Evidence(
-            long id, long appealId, EvidenceKind kind, String title, String content,
+            long id, long appealId, Long handleId, EvidenceKind kind, String title, String content,
             String linkUrl, String storageKey, String fileName, String contentType,
             Long fileSize, String fileSha256, long submittedBy, String submittedByName,
             LocalDateTime submittedAt) {}
@@ -56,6 +56,16 @@ public final class Appeal {
     /** 补证或裁决时的分项调整。 */
     public record Adjustment(String indicatorCode, BigDecimal newScore, String reason) {}
 
+    /** 既往已接受结论的一条分项差异，供 REBASE 逐条确认时展示。 */
+    public record PriorAdjustment(String indicatorCode, BigDecimal oldScore, BigDecimal newScore, String reason) {}
+
+    /** 当前工作版累计结论中的一条申诉修正记录。 */
+    public record PriorResolution(long appealId, Long handleId, Long resultId, String status, String reason,
+                                  String createdAt, List<PriorAdjustment> adjustments) {}
+
+    /** REBASE 时对一条既往结论的显式处置。 */
+    public record RebaseDecision(Long appealId, String decision) {}
+
     /** 申请人/教师详情；教师额外看到当前工作基线与受理、裁决入口。 */
     public record View(
             long id, long projectId, long cycleId, long originalResultId, long memberId,
@@ -68,8 +78,13 @@ public final class Appeal {
             ResultSummary publishedAppealResult,
             Policy policy, boolean appealWindowOpen, LocalDateTime appealWindowEndsAt,
             List<Evidence> evidence, List<Handle> handles,
+            List<PriorResolution> priorResolutions,
             boolean canSupplement, boolean canManage, boolean canDecide,
-            Contribution.CurrentWork currentWork) {}
+            Contribution.CurrentWork currentWork) {
+        public View {
+            if (priorResolutions == null) priorResolutions = List.of();
+        }
+    }
 
     /** 文件下载载荷。 */
     public record Download(String fileName, String contentType, byte[] bytes) {}

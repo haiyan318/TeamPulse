@@ -161,9 +161,18 @@ class AppealFlowTests {
                 Map.of("ruleVersionId", c.ruleId(), "cycleId", c.cycleId(), "memberId", c.m1(),
                         "dataCutoff", "2026-10-22 18:00:00", "requestKey", "gen-" + UUID.randomUUID()), 200);
         long resultId = gen.at("/result/id").asLong();
-        call(teacher, "POST", "/projects/" + c.pid() + "/contributions/publish?cycleId=" + c.cycleId()
-                + "&resultId=" + resultId + "&memberId=" + c.m1() + "&requestKey=pub-" + UUID.randomUUID(), null, 200);
+        publishResult(c, teacher, resultId, "pub-" + UUID.randomUUID());
         return resultId;
+    }
+
+    void publishResult(Ctx c, Actor teacher, long resultId, String key) throws Exception {
+        call(teacher, "POST", "/projects/" + c.pid() + "/contributions/publish?cycleId=" + c.cycleId()
+                + "&resultId=" + resultId + "&memberId=" + c.m1() + "&requestKey=" + key, null, 200);
+    }
+
+    java.math.BigDecimal score(long resultId, String indicator) {
+        return jdbc.queryForObject("SELECT score FROM indicator_score WHERE result_id=? AND indicator_code=?",
+                java.math.BigDecimal.class, resultId, indicator);
     }
 
     Map<String, Object> appealBody(long resultId, String indicator, String reason, String requestKey) {
@@ -200,7 +209,8 @@ class AppealFlowTests {
         long appealId = appeal.get("id").asLong();
         assertEquals("PENDING", appeal.get("status").asString());
         assertEquals(1, appeal.at("/evidence").size());
-        assertEquals(1, appeal.at("/handles").size());
+        assertTrue(appeal.at("/handles").isEmpty());
+        assertTrue(appeal.at("/evidence/0/handleId").isNull());
         assertEquals(1, appeal.get("statusVersion").asInt());
 
         var replay = call(a, "POST", "/projects/" + c.pid() + "/appeals",
@@ -238,7 +248,19 @@ class AppealFlowTests {
         assertEquals("PROCESSING", supplemented.get("status").asString());
         assertEquals(4, supplemented.get("statusVersion").asInt());
         assertEquals(2, supplemented.at("/evidence").size());
-        assertEquals(4, supplemented.at("/handles").size());
+        assertEquals(3, supplemented.at("/handles").size());
+        assertFalse(supplemented.at("/evidence/1/handleId").isNull());
+        assertEquals(supplemented.at("/handles/2/id").asLong(),
+                supplemented.at("/evidence/1/handleId").asLong());
+
+        // D07：2000 字以内理由必须成功，超过 2000 字明确返回 400，不返回 503。
+        String reason1001 = "申".repeat(1001);
+        var longReason = call(a, "POST", "/projects/" + c.pid() + "/appeals",
+                appealBody(resultId, "TASK_COMPLETION", reason1001, "reason-1001"), 200);
+        assertEquals(1001, longReason.get("reason").asString().codePointCount(0,
+                longReason.get("reason").asString().length()));
+        rawCall(a, "POST", "/projects/" + c.pid() + "/appeals",
+                appealBody(resultId, "EVIDENCE_QUALITY", "超".repeat(2001), "reason-2001"), 400);
 
         // 窗口关闭后：已有争议仍返回原工单，新争议返回规则与联系指引，不新增工单。
         jdbc.update("UPDATE result_publication SET published_at='2026-10-01 00:00:00' WHERE result_id=?", resultId);
@@ -254,6 +276,93 @@ class AppealFlowTests {
         var detail = call(a, "GET", "/projects/" + c.pid() + "/appeals/" + appealId, null, 200);
         assertEquals("PROCESSING", detail.get("status").asString());
         assertEquals(2, detail.at("/evidence").size());
+    }
+
+    @Test
+    void rebaseRequiresExplicitInheritRevokeOverrideAndLinksHandles() throws Exception {
+        var teacher = actor("TEACHER");
+        var a = actor("STUDENT");
+        var b = actor("STUDENT");
+        var c = fixture(teacher, a, b);
+        seedFacts(c, teacher);
+        long v1 = publishV1(c, teacher);
+
+        var first = createAppeal(a, c, v1, "EVIDENCE_QUALITY", "rebase-first");
+        long firstId = first.get("id").asLong();
+        acceptAppeal(teacher, c, firstId, "rebase-first-accept");
+        var d1 = call(teacher, "POST", "/projects/" + c.pid() + "/appeals/" + firstId + "/decision",
+                Map.of("decision", "ACCEPT", "reason", "首次调整成果质量", "expectedStatusVersion", 2,
+                        "expectedBaseResultId", v1, "requestKey", "rebase-d1-" + UUID.randomUUID(),
+                        "adjustments", List.of(Map.of("indicatorCode", "EVIDENCE_QUALITY", "newScore", 90,
+                                "reason", "补充成果质量分"))), 200);
+        long v2 = d1.at("/latestAppealRevision/resultId").asLong();
+        publishResult(c, teacher, v2, "pub-rebase-v2-" + UUID.randomUUID());
+
+        var second = createAppeal(a, c, v2, "TASK_DIFFICULTY", "rebase-second");
+        long secondId = second.get("id").asLong();
+        acceptAppeal(teacher, c, secondId, "rebase-second-accept");
+        Map<String, Object> decision = new LinkedHashMap<>();
+        decision.put("decision", "ACCEPT");
+        decision.put("reason", "字".repeat(1001)); // D07：裁决理由同样必须支持 2000 字内
+        decision.put("expectedStatusVersion", 2);
+        decision.put("expectedBaseResultId", v2);
+        decision.put("requestKey", "rebase-missing-" + UUID.randomUUID());
+        decision.put("adjustments", List.of(Map.of("indicatorCode", "TASK_DIFFICULTY", "newScore", 70,
+                "reason", "调整难度")));
+        decision.put("rebase", true);
+        decision.put("dataCutoff", "2026-10-22 18:00:00");
+        var missing = rawCall(teacher, "POST", "/projects/" + c.pid() + "/appeals/" + secondId + "/decision",
+                decision, 422);
+        assertEquals("REBASE_CONFIRMATIONS_REQUIRED", missing.get("code").asString());
+        // 同一指标已声明继承，却同时提交本次覆盖调整，必须明确冲突。
+        Map<String, Object> conflict = new LinkedHashMap<>(decision);
+        conflict.put("requestKey", "rebase-conflict-" + UUID.randomUUID());
+        conflict.put("reason", "同指标冲突");
+        conflict.put("adjustments", List.of(
+                Map.of("indicatorCode", "EVIDENCE_QUALITY", "newScore", 95),
+                Map.of("indicatorCode", "TASK_DIFFICULTY", "newScore", 70)));
+        conflict.put("rebaseDecisions", List.of(Map.of("appealId", firstId, "decision", "INHERIT")));
+        var conflictResponse = rawCall(teacher, "POST",
+                "/projects/" + c.pid() + "/appeals/" + secondId + "/decision", conflict, 422);
+        assertEquals("APPEAL_RESOLUTION_CONFLICT", conflictResponse.get("code").asString());
+
+        decision.put("requestKey", "rebase-inherit-" + UUID.randomUUID());
+        decision.put("rebaseDecisions", List.of(Map.of("appealId", firstId, "decision", "INHERIT")));
+        var d2 = call(teacher, "POST", "/projects/" + c.pid() + "/appeals/" + secondId + "/decision", decision, 200);
+        long v3 = d2.at("/latestAppealRevision/resultId").asLong();
+        assertEquals(0, score(v3, "EVIDENCE_QUALITY").compareTo(new java.math.BigDecimal("90")));
+        assertEquals(0, score(v3, "TASK_DIFFICULTY").compareTo(new java.math.BigDecimal("70")));
+        var detail = call(teacher, "GET", "/projects/" + c.pid() + "/appeals/" + secondId, null, 200);
+        assertTrue(detail.get("priorResolutions").size() >= 2);
+        assertFalse(detail.at("/priorResolutions/0/handleId").isNull());
+        String delta = jdbc.queryForObject("SELECT delta_json FROM result_revision WHERE new_result_id=?",
+                String.class, v3);
+        assertTrue(delta.contains("\"handleId\""));
+        assertTrue(delta.contains("\"confirmedByHandleId\""));
+        assertTrue(delta.contains("\"rebaseDecisions\""));
+        publishResult(c, teacher, v3, "pub-rebase-v3-" + UUID.randomUUID());
+
+        var third = createAppeal(a, c, v3, "VALID_RECORD", "rebase-third");
+        long thirdId = third.get("id").asLong();
+        acceptAppeal(teacher, c, thirdId, "rebase-third-accept");
+        Map<String, Object> revoke = new LinkedHashMap<>();
+        revoke.put("decision", "ACCEPT");
+        revoke.put("reason", "撤销旧成果质量修正，继承难度修正");
+        revoke.put("expectedStatusVersion", 2);
+        revoke.put("expectedBaseResultId", v3);
+        revoke.put("requestKey", "rebase-revoke-" + UUID.randomUUID());
+        revoke.put("adjustments", List.of(Map.of("indicatorCode", "VALID_RECORD", "newScore", 80,
+                "reason", "调整有效记录")));
+        revoke.put("rebase", true);
+        revoke.put("dataCutoff", "2026-10-22 18:00:00");
+        revoke.put("rebaseDecisions", List.of(
+                Map.of("appealId", firstId, "decision", "REVOKE"),
+                Map.of("appealId", secondId, "decision", "INHERIT")));
+        var d3 = call(teacher, "POST", "/projects/" + c.pid() + "/appeals/" + thirdId + "/decision", revoke, 200);
+        long v4 = d3.at("/latestAppealRevision/resultId").asLong();
+        assertEquals(0, score(v4, "EVIDENCE_QUALITY").compareTo(new java.math.BigDecimal("80")));
+        assertEquals(0, score(v4, "TASK_DIFFICULTY").compareTo(new java.math.BigDecimal("70")));
+        assertEquals(0, score(v4, "VALID_RECORD").compareTo(new java.math.BigDecimal("80")));
     }
 
     @Test

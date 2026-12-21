@@ -83,7 +83,8 @@ public class AppealService {
                                       String requestKey, String fileName, String contentType, byte[] bytes) {}
     public record DecisionInput(String decision, String reason, Long expectedStatusVersion,
                                 Long expectedBaseResultId, String requestKey, List<Appeal.Adjustment> adjustments,
-                                List<Long> overrideAppealIds, Boolean rebase, String dataCutoff) {}
+                                List<Long> overrideAppealIds, Boolean rebase, String dataCutoff,
+                                List<Appeal.RebaseDecision> rebaseDecisions) {}
     public record PolicyInput(Integer appealWindowDays, String policyRef, String contactName, String contactEntry) {}
 
     // ==================== 策略 ====================
@@ -100,7 +101,7 @@ public class AppealService {
         int days = input.appealWindowDays() == null ? 7 : input.appealWindowDays();
         check(days >= 1 && days <= 90, "申诉窗口须为 1～90 天");
         String ref = optional(input.policyRef(), 255, "规则说明");
-        if (ref.isEmpty()) ref = "APPEAL_WINDOW_" + days + "D";
+        if (ref.isEmpty()) ref = "申诉窗口：原结果最近发布后 " + days + " 天内";
         String contactName = optional(input.contactName(), 64, "联系人显示名");
         if (contactName.isEmpty()) contactName = appeals.courseTeacherName(projectId);
         String contactEntry = required(input.contactEntry(), 255, "课程公开联系入口");
@@ -116,7 +117,7 @@ public class AppealService {
     /** 未配置时提供可核对的默认值：窗口 7 天，联系入口为课程任课教师。 */
     private Appeal.Policy effectivePolicy(long projectId) {
         return appeals.policy(projectId).orElseGet(() -> new Appeal.Policy(projectId, 7,
-                "DEFAULT_7_DAYS", appeals.courseTeacherName(projectId),
+                "申诉窗口：原结果最近发布后 7 天内", appeals.courseTeacherName(projectId),
                 "请在课程内联系任课教师", null, null));
     }
 
@@ -182,11 +183,10 @@ public class AppealService {
             return view(actor, project, appeals.findByDispute(result.id(), membershipId, disputeKey)
                     .orElseThrow(CollaborationException::conflict));
         }
+        // 初始材料在申请时写入，handle_id 为空；只有后续受理/补证/裁决动作进入处理记录。
         for (MaterialInput m : materials) {
-            insertMaterial(appealId, m, actor, now);
+            insertMaterial(appealId, m, null, actor, now);
         }
-        appeals.insertHandle(appealId, Appeal.HandleAction.SUBMIT, Appeal.Status.PENDING,
-                Appeal.Status.PENDING, "提交申诉", "", 1, actor.id(), now);
         Appeal.Row saved = appeals.find(projectId, appealId).orElseThrow();
         audit.record(projectId, teamId, "APPEAL", appealId, "APPEAL_CREATED", actor.id(), null,
                 Map.of("originalResultId", result.id(), "disputeKey", disputeKey, "status", "PENDING"), reason);
@@ -315,11 +315,11 @@ public class AppealService {
                     "补证期限已到，当前工单不能继续补交材料", Map.of("supplementDueAt",
                     row.supplementDueAt() == null ? "" : row.supplementDueAt().toString()));
         }
-        for (MaterialInput m : materials) insertMaterial(appealId, m, actor, now);
         long next = expected + 1;
+        long handleId = appeals.insertHandle(appealId, Appeal.HandleAction.SUPPLEMENT,
+                Appeal.Status.NEEDS_INFO, Appeal.Status.PROCESSING, comment, "", next, actor.id(), now);
+        for (MaterialInput m : materials) insertMaterial(appealId, m, handleId, actor, now);
         if (!appeals.updateStatus(appealId, expected, Appeal.Status.PROCESSING, "", null, now())) throw conflict();
-        appeals.insertHandle(appealId, Appeal.HandleAction.SUPPLEMENT, Appeal.Status.NEEDS_INFO,
-                Appeal.Status.PROCESSING, comment, "", next, actor.id(), now);
         audit.record(projectId, teamIdOf(projectId, row.memberId()), "APPEAL", appealId,
                 "APPEAL_SUPPLEMENTED", actor.id(), Map.of("status", "NEEDS_INFO"),
                 Map.of("status", "PROCESSING", "materials", materials.size()), comment);
@@ -360,11 +360,11 @@ public class AppealService {
         }
         var stored = files.store("appeal", projectId, fileName, contentType, input.bytes());
         try {
-            insertFile(appealId, title, stored, actor, now);
             long next = expected + 1;
-            if (!appeals.updateStatus(appealId, expected, Appeal.Status.PROCESSING, "", null, now)) throw conflict();
-            appeals.insertHandle(appealId, Appeal.HandleAction.SUPPLEMENT, Appeal.Status.NEEDS_INFO,
-                    Appeal.Status.PROCESSING, comment, "", next, actor.id(), now);
+            long handleId = appeals.insertHandle(appealId, Appeal.HandleAction.SUPPLEMENT,
+                    Appeal.Status.NEEDS_INFO, Appeal.Status.PROCESSING, comment, "", next, actor.id(), now);
+            insertFile(appealId, handleId, title, stored, actor, now);
+            if (!appeals.updateStatus(appealId, expected, Appeal.Status.PROCESSING, "", null, now())) throw conflict();
             audit.record(projectId, teamIdOf(projectId, row.memberId()), "APPEAL", appealId,
                     "APPEAL_SUPPLEMENTED", actor.id(), Map.of("status", "NEEDS_INFO"),
                     Map.of("status", "PROCESSING", "fileName", fileName), comment);
@@ -394,9 +394,12 @@ public class AppealService {
         List<Long> overrides = input.overrideAppealIds() == null ? List.of() : input.overrideAppealIds();
         boolean rebase = Boolean.TRUE.equals(input.rebase());
         String dataCutoff = input.dataCutoff();
+        List<Appeal.RebaseDecision> rebaseDecisions = input.rebaseDecisions() == null ? List.of()
+                : input.rebaseDecisions();
         String payload = Hash.sha256("DECISION|" + appealId + "|" + decision + "|" + expected + "|"
                 + (input.expectedBaseResultId() == null ? "" : input.expectedBaseResultId()) + "|" + reason + "|"
-                + canonicalAdjustments(adjustments) + "|" + overrides + "|" + rebase + "|" + dataCutoff);
+                + canonicalAdjustments(adjustments) + "|" + overrides + "|" + rebase + "|" + dataCutoff + "|"
+                + canonicalRebaseDecisions(rebaseDecisions));
         var receipt = receipt(projectId, actor, "APPEAL_DECISION", requestKey, payload);
         if (receipt != null) return receipt;
 
@@ -438,17 +441,19 @@ public class AppealService {
                     "当前工作基线已变化，请刷新复核后再提交", baseConflictDetail(scope.currentWorkResultId()));
         }
         long baseId = input.expectedBaseResultId();
+        // 先落本次裁决处理记录，修正版本才能在 delta_json 中引用明确的 handleId。
+        long handleId = appeals.insertHandle(appealId, Appeal.HandleAction.ACCEPT_APPEAL,
+                Appeal.Status.PROCESSING, Appeal.Status.ACCEPTED, reason, "", next, actor.id(), now);
         Contribution.Result revised = contributions.applyAppealRevision(actor, projectId, row.cycleId(),
-                row.memberId(), baseId, appealId, reason, adjustments, overrides, rebase, dataCutoff);
+                row.memberId(), baseId, appealId, reason, adjustments, overrides, rebase, dataCutoff,
+                rebaseDecisions, handleId);
         if (!appeals.decide(appealId, expected, Appeal.Status.ACCEPTED, baseId, revised.id(), now)) {
             throw conflict();
         }
-        appeals.insertHandle(appealId, Appeal.HandleAction.ACCEPT_APPEAL, Appeal.Status.PROCESSING,
-                Appeal.Status.ACCEPTED, reason, "", next, actor.id(), now);
         audit.record(projectId, teamIdOf(projectId, row.memberId()), "APPEAL", appealId,
                 "APPEAL_ACCEPTED_BY_DECISION", actor.id(), Map.of("status", "PROCESSING"),
                 Map.of("status", "ACCEPTED", "newResultId", revised.id(), "baseResultId", baseId,
-                        "resultStatus", revised.status().name()), reason);
+                        "handleId", handleId, "resultStatus", revised.status().name()), reason);
         Appeal.View view = view(actor, project, appeals.find(projectId, appealId).orElseThrow());
         writeReceipt(projectId, actor, "APPEAL_DECISION", requestKey, payload, view, now);
         return view;
@@ -525,18 +530,20 @@ public class AppealService {
         return out;
     }
 
-    private void insertMaterial(long appealId, MaterialInput m, AccountProfile actor, LocalDateTime now) {
-        Appeal.Evidence e = new Appeal.Evidence(0, appealId, Appeal.EvidenceKind.valueOf(m.kind()), m.title(),
-                "TEXT".equals(m.kind()) ? m.content() : null, "LINK".equals(m.kind()) ? m.linkUrl() : null,
+    private void insertMaterial(long appealId, MaterialInput m, Long handleId, AccountProfile actor,
+                                LocalDateTime now) {
+        Appeal.Evidence e = new Appeal.Evidence(0, appealId, handleId, Appeal.EvidenceKind.valueOf(m.kind()),
+                m.title(), "TEXT".equals(m.kind()) ? m.content() : null,
+                "LINK".equals(m.kind()) ? m.linkUrl() : null,
                 null, null, null, null, null, actor.id(), actor.username(), now);
         appeals.insertEvidence(appealId, e);
     }
 
-    private void insertFile(long appealId, String title, FileStorage.Stored stored, AccountProfile actor,
-                            LocalDateTime now) {
-        Appeal.Evidence e = new Appeal.Evidence(0, appealId, Appeal.EvidenceKind.FILE, title, null, null,
-                stored.storageKey(), stored.fileName(), stored.contentType(), stored.size(), stored.sha256(),
-                actor.id(), actor.username(), now);
+    private void insertFile(long appealId, Long handleId, String title, FileStorage.Stored stored,
+                            AccountProfile actor, LocalDateTime now) {
+        Appeal.Evidence e = new Appeal.Evidence(0, appealId, handleId, Appeal.EvidenceKind.FILE, title,
+                null, null, stored.storageKey(), stored.fileName(), stored.contentType(), stored.size(),
+                stored.sha256(), actor.id(), actor.username(), now);
         appeals.insertEvidence(appealId, e);
     }
 
@@ -562,6 +569,8 @@ public class AppealService {
                 summary(row.publishedAppealResultId(), false),
                 policy, windowEndsAt != null && !now.isAfter(windowEndsAt), windowEndsAt,
                 evidence, handles,
+                teacher ? contributions.currentAppealResolutions(row.projectId(), row.cycleId(), row.memberId())
+                        : List.of(),
                 applicant && row.status() == Appeal.Status.NEEDS_INFO && row.supplementDueAt() != null
                         && !now.isAfter(row.supplementDueAt()),
                 teacher && (row.status() == Appeal.Status.PENDING || row.status() == Appeal.Status.PROCESSING),
@@ -665,6 +674,15 @@ public class AppealService {
         StringBuilder sb = new StringBuilder();
         for (Appeal.Adjustment a : adjustments) {
             sb.append(a.indicatorCode()).append(':').append(a.newScore()).append(':').append(a.reason()).append(';');
+        }
+        return sb.toString();
+    }
+
+    private static String canonicalRebaseDecisions(List<Appeal.RebaseDecision> decisions) {
+        StringBuilder sb = new StringBuilder();
+        for (Appeal.RebaseDecision d : decisions) {
+            sb.append(d.appealId()).append(':').append(d.decision() == null ? "" : d.decision().toUpperCase())
+                    .append(';');
         }
         return sb.toString();
     }

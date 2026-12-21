@@ -22,8 +22,12 @@ public class AuditRecorder {
 
     public long record(long projectId, Long teamId, String objectType, long objectId, String action,
                        long operatorId, Object before, Object after, String reason) {
+        String text = reason == null ? "" : reason;
+        if (text.codePointCount(0, text.length()) > 2000) {
+            text = text.substring(0, text.offsetByCodePoints(0, 2000));
+        }
         return audits.insert(projectId, teamId, objectType, objectId, action, operatorId,
-                json(before), json(after), reason == null ? "" : reason, now());
+                json(before), json(after), text, now());
     }
 
     private String json(Object value) {
