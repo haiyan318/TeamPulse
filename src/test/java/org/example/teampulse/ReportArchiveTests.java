@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.env.Environment;
+import org.example.teampulse.application.reporting.ReportService;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import tools.jackson.databind.JsonNode;
@@ -25,6 +26,7 @@ class ReportArchiveTests {
     @Autowired Environment env;
     @Autowired JsonMapper mapper;
     @Autowired JdbcTemplate jdbc;
+    @Autowired ReportService reportService;
     final HttpClient client = HttpClient.newHttpClient();
 
     record Actor(String token, String username, long id) {}
@@ -259,6 +261,15 @@ class ReportArchiveTests {
         makeLeader(c, teacher, c.m2());
         rawCall(a, "GET", "/projects/" + c.pid() + "/reports/" + reportIdA, null, 403);
         download(a, "/projects/" + c.pid() + "/reports/" + reportIdA + "/download", 403);
+
+        // D01：启动恢复必须在可写事务中执行，否则中断任务无法标记为失败。
+        jdbc.update("UPDATE report_job SET status='GENERATING',error_message='',completed_at=NULL WHERE report_id=?",
+                reportIdA);
+        reportService.recoverInterrupted();
+        assertEquals("FAILED", jdbc.queryForObject("SELECT status FROM report_job WHERE report_id=?",
+                String.class, reportIdA));
+        assertTrue(jdbc.queryForObject("SELECT error_message FROM report_job WHERE report_id=?",
+                String.class, reportIdA).contains("重启"));
     }
 
     @Test

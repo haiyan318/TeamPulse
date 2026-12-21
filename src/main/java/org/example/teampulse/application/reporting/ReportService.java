@@ -85,6 +85,7 @@ public class ReportService {
     }
 
     /** 启动时把上次进程中断的任务标为失败，允许用户显式重试；不伪装成功。 */
+    @Transactional
     @EventListener(ApplicationReadyEvent.class)
     public void recoverInterrupted() {
         reports.interruptUnfinished();
