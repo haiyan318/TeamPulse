@@ -4,7 +4,9 @@ import static org.example.teampulse.application.collaboration.CollaborationExcep
 import static org.example.teampulse.domain.TaskStatus.*;
 
 import java.util.List;
+import java.util.Map;
 import org.example.teampulse.application.auth.AccountProfile;
+import org.example.teampulse.application.reporting.AuditRecorder;
 import org.example.teampulse.domain.*;
 import org.example.teampulse.repository.*;
 import org.springframework.stereotype.Service;
@@ -18,14 +20,16 @@ public class TaskStatusService {
     private final TaskRepository tasks;
     private final HistoryRepository history;
     private final SchedulePlanService schedules;
+    private final AuditRecorder audit;
 
     public TaskStatusService(GroupService groups, ProjectRepository projects, TaskRepository tasks,
-                             HistoryRepository history, SchedulePlanService schedules) {
+                             HistoryRepository history, SchedulePlanService schedules, AuditRecorder audit) {
         this.groups = groups;
         this.projects = projects;
         this.tasks = tasks;
         this.history = history;
         this.schedules = schedules;
+        this.audit = audit;
     }
 
     public record Change(TaskStatus target, long rowVersion, String reason, Long successorMemberId) {}
@@ -111,6 +115,8 @@ public class TaskStatusService {
             check(successor == null, "仅在恢复任务且原负责人失效时可指定承接人");
         }
         if (!history.transition(task, target, actor.id(), reason, null)) throw conflict();
+        audit.record(projectId, teamId, "TASK", taskId, "TASK_STATUS_CHANGED", actor.id(),
+                Map.of("status", task.status().name()), Map.of("status", target.name()), reason);
         if (target == NOT_STARTED) {
             // 从取消时的分工判断是否需要追加新版本，避免漏掉取消期间离组的参与人。
             var members = task.retainedAssignments(replace ? successor : owner, active);

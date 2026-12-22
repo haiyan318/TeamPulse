@@ -2,6 +2,7 @@ package org.example.teampulse.application.collaboration;
 
 import java.util.*;
 import org.example.teampulse.application.auth.AccountProfile;
+import org.example.teampulse.application.reporting.AuditRecorder;
 import org.example.teampulse.domain.*;
 import org.example.teampulse.repository.*;
 import org.springframework.stereotype.Service;
@@ -14,13 +15,15 @@ public class TaskHandoverService implements TaskHandover {
     private final MembershipRepository groups;
     private final TaskRepository tasks;
     private final ProjectRepository audit;
+    private final AuditRecorder auditTrail;
 
     public TaskHandoverService(ProjectService projects, MembershipRepository groups,
-                               TaskRepository tasks, ProjectRepository audit) {
+                               TaskRepository tasks, ProjectRepository audit, AuditRecorder auditTrail) {
         this.projects = projects;
         this.groups = groups;
         this.tasks = tasks;
         this.audit = audit;
+        this.auditTrail = auditTrail;
     }
 
     private Team get(long projectId, long teamId, long memberId) {
@@ -60,15 +63,24 @@ public class TaskHandoverService implements TaskHandover {
             var task = tasks.find(teamId, transfer.taskId()).orElseThrow(CollaborationException::conflict);
             if (task.rowVersion() != transfer.taskVersion()) throw conflict();
             tasks.reviseAssignments(task, task.retainedAssignments(transfer.successorMemberId(), remaining), actor.id());
+            var after = tasks.find(teamId, transfer.taskId()).orElseThrow(CollaborationException::conflict);
+            auditTrail.record(projectId, teamId, "TASK", transfer.taskId(), "TASK_HANDOVER", actor.id(),
+                    task, after, "member=" + memberId + " -> " + transfer.successorMemberId());
         }
         // 仅参与的任务无需教师指定承接人，同一事务追加分工版本，保留离组前的分工。
         for (long id : tasks.participatingTaskIds(teamId, memberId)) {
             var task = tasks.find(teamId, id).orElseThrow(CollaborationException::conflict);
             tasks.reviseAssignments(task, task.retainedAssignments(task.ownerId(), remaining), actor.id());
+            var after = tasks.find(teamId, id).orElseThrow(CollaborationException::conflict);
+            auditTrail.record(projectId, teamId, "TASK", id, "TASK_PARTICIPANT_REMOVED", actor.id(),
+                    task, after, "member=" + memberId + " left team");
         }
         Long leader = Objects.equals(team.leaderId(), memberId) ? null : team.leaderId();
         if (!groups.change(teamId, command.version(), leader) || !groups.deactivate(teamId, memberId)) throw conflict();
         audit.recordChange(actor.id(), "MEMBER_LEFT", teamId, "member=" + memberId + ", transfers=" + transfers.size());
-        return groups.team(projectId, teamId).orElseThrow();
+        var afterTeam = groups.team(projectId, teamId).orElseThrow();
+        auditTrail.record(projectId, teamId, "MEMBERSHIP", memberId, "MEMBER_LEFT", actor.id(),
+                team, afterTeam, "transfers=" + transfers.size());
+        return afterTeam;
     }
 }

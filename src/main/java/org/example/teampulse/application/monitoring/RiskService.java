@@ -9,6 +9,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.*;
 import org.example.teampulse.application.auth.AccountProfile;
 import org.example.teampulse.application.collaboration.*;
+import org.example.teampulse.application.reporting.AuditRecorder;
 import org.example.teampulse.domain.*;
 import org.example.teampulse.domain.RiskEvent.*;
 import org.example.teampulse.repository.*;
@@ -29,11 +30,12 @@ public class RiskService {
     private final RiskRepository risks;
     private final RiskEngine engine;
     private final JsonMapper mapper;
+    private final AuditRecorder audit;
 
     public RiskService(ProjectService projectService, ProjectRepository projects,
                        MembershipRepository memberships, DependencyRepository dependencies,
                        SchedulePlanService schedulePlans, RiskRepository risks,
-                       RiskEngine engine, JsonMapper mapper) {
+                       RiskEngine engine, JsonMapper mapper, AuditRecorder audit) {
         this.projectService = projectService;
         this.projects = projects;
         this.memberships = memberships;
@@ -42,6 +44,7 @@ public class RiskService {
         this.risks = risks;
         this.engine = engine;
         this.mapper = mapper;
+        this.audit = audit;
     }
 
     public record RuleCommand(Integer upcomingDays, Integer staleDays, BigDecimal imbalanceRatio,
@@ -141,6 +144,8 @@ public class RiskService {
         }
         projects.recordChange(actor.id(), "RISK_HANDLED", riskId,
                 "project=" + projectId + ", status=" + event.status() + "->" + input.targetStatus());
+        audit.record(projectId, event.teamId(), "RISK_EVENT", riskId, "RISK_HANDLED", actor.id(),
+                Map.of("status", event.status().name()), Map.of("status", input.targetStatus().name()), note);
         return detail(actor, projectId, riskId);
     }
 
@@ -166,6 +171,9 @@ public class RiskService {
         long id = risks.createRule(projectId, upcoming, stale, ratio.setScale(2), minTasks, actor.id(), now());
         projects.recordChange(actor.id(), "RISK_RULE_CREATED", id,
                 "project=" + projectId + ", upcoming=" + upcoming + ", stale=" + stale + ", ratio=" + ratio);
+        audit.record(projectId, null, "RISK_RULE", id, "RISK_RULE_CREATED", actor.id(), null,
+                Map.of("upcomingDays", upcoming, "staleDays", stale, "imbalanceRatio", ratio,
+                        "minTasksForImbalance", minTasks), "");
         return risks.latestRule(projectId).orElseThrow();
     }
 

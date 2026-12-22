@@ -82,6 +82,8 @@ public class DashboardService {
         Scope scope = resolveScope(actor, projectId, teamId);
         var triple = schedules.versionTriple(projectId);
         LocalDateTime now = now();
+        // R19：已关闭/归档项目按只读查询处理，查询本身不得回写统计快照。
+        boolean writable = projects.project(projectId, false).map(p -> p.isEditable()).orElse(false);
 
         Dashboard.Snapshot snap = null;
         boolean didRefresh = false;
@@ -100,7 +102,7 @@ public class DashboardService {
             }
         }
         if (snap == null) {
-            snap = recompute(projectId, scope, triple, now);
+            snap = recompute(projectId, scope, triple, now, writable);
             didRefresh = true;
         }
         long done = n(snap.counts(), "DONE");
@@ -121,7 +123,7 @@ public class DashboardService {
     }
 
     private Dashboard.Snapshot recompute(long projectId, Scope scope, ScheduleRepository.VersionTriple triple,
-                                         LocalDateTime at) {
+                                         LocalDateTime at, boolean persist) {
         Map<String, Long> counts = statistics.countByStatus(projectId, scope.teamId(), scope.crossTeam());
         Map<String, Long> ordered = new LinkedHashMap<>();
         for (TaskStatus s : TaskStatus.values()) ordered.put(s.name(), n(counts, s.name()));
@@ -133,9 +135,9 @@ public class DashboardService {
         BigDecimal rate = active == 0 ? null
                 : BigDecimal.valueOf(done).multiply(BigDecimal.valueOf(100))
                         .divide(BigDecimal.valueOf(active), 2, RoundingMode.HALF_UP);
-        long id = statistics.upsertSnapshot(projectId, scope.scopeKey(), scope.teamId(),
+        long id = persist ? statistics.upsertSnapshot(projectId, scope.scopeKey(), scope.teamId(),
                 triple.depVersion(), triple.planVersionId(), triple.scheduleStateVersion(),
-                ordered, active, rate, at);
+                ordered, active, rate, at) : 0L;
         return new Dashboard.Snapshot(id, projectId, scope.scopeKey(), scope.teamId(),
                 triple.depVersion(), triple.planVersionId(), triple.scheduleStateVersion(),
                 ordered, active, rate, at);
@@ -170,6 +172,7 @@ public class DashboardService {
         }
         var triple = schedules.versionTriple(projectId);
         LocalDateTime now = now();
+        boolean writable = projects.project(projectId, false).map(p -> p.isEditable()).orElse(false);
         Dashboard.Snapshot snap = statistics.findSnapshot(projectId, scope.scopeKey(),
                 triple.depVersion(), triple.planVersionId(), triple.scheduleStateVersion()).orElse(null);
         boolean stale = true;
@@ -177,7 +180,7 @@ public class DashboardService {
                 triple.scheduleStateVersion(), now, SNAPSHOT_TTL_MINUTES)) {
             stale = false;
         } else {
-            snap = recompute(projectId, scope, triple, now);
+            snap = recompute(projectId, scope, triple, now, writable);
         }
         long total = statistics.countDetail(projectId, scope.teamId(), scope.crossTeam(), status);
         List<Dashboard.DetailItem> rows = statistics.detail(projectId, scope.teamId(), scope.crossTeam(),

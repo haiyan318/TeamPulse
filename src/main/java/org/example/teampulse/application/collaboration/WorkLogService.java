@@ -12,6 +12,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.HexFormat;
 import java.util.List;
 import org.example.teampulse.application.auth.AccountProfile;
+import org.example.teampulse.application.reporting.AuditRecorder;
 import org.example.teampulse.domain.*;
 import org.example.teampulse.repository.*;
 import org.springframework.stereotype.Service;
@@ -26,13 +27,15 @@ public class WorkLogService {
     private final ProjectRepository projects;
     private final TaskRepository tasks;
     private final WorkLogRepository logs;
+    private final AuditRecorder audit;
 
     public WorkLogService(GroupService groups, ProjectRepository projects,
-                          TaskRepository tasks, WorkLogRepository logs) {
+                          TaskRepository tasks, WorkLogRepository logs, AuditRecorder audit) {
         this.groups = groups;
         this.projects = projects;
         this.tasks = tasks;
         this.logs = logs;
+        this.audit = audit;
     }
 
     public record Command(String content, BigDecimal hoursSpent, String problems, String nextPlan,
@@ -79,7 +82,9 @@ public class WorkLogService {
         long id = logs.create(taskId, actor.id(), validated.content, validated.hours,
                 validated.problems, validated.nextPlan, opaqueKey, hash, now);
         projects.recordChange(actor.id(), "WORK_LOG_CREATED", id, "task=" + taskId + ", hours=" + validated.hours);
-        return logs.find(taskId, id).orElseThrow();
+        WorkLog created = logs.find(taskId, id).orElseThrow();
+        audit.record(projectId, teamId, "WORK_LOG", id, "WORK_LOG_CREATED", actor.id(), null, created, "");
+        return created;
     }
 
     @Transactional
@@ -101,7 +106,9 @@ public class WorkLogService {
         }
         projects.recordChange(actor.id(), "WORK_LOG_REVISED", logId,
                 "task=" + taskId + ", version=" + (input.expectedVersion() + 1));
-        return logs.find(taskId, logId).orElseThrow();
+        WorkLog updated = logs.find(taskId, logId).orElseThrow();
+        audit.record(projectId, teamId, "WORK_LOG", logId, "WORK_LOG_REVISED", actor.id(), existing, updated, "");
+        return updated;
     }
 
     @Transactional
@@ -111,7 +118,7 @@ public class WorkLogService {
         tasks.find(teamId, taskId).orElseThrow(CollaborationException::denied);
         if (!isVerifier(actor, team)) throw denied();
         if (!project.isEditable()) throw new CollaborationException(Code.PROJECT_CLOSED, "项目已关闭，仅可查阅");
-        logs.find(taskId, logId).orElseThrow(CollaborationException::denied);
+        WorkLog before = logs.find(taskId, logId).orElseThrow(CollaborationException::denied);
         check(input.status() == WorkLog.VerifyStatus.VERIFIED || input.status() == WorkLog.VerifyStatus.INVALID,
                 "核对结果须为有效或无效");
         String note = input.status() == WorkLog.VerifyStatus.INVALID
@@ -122,7 +129,10 @@ public class WorkLogService {
         }
         projects.recordChange(actor.id(), "WORK_LOG_VERIFIED", logId,
                 "task=" + taskId + ", version=" + input.expectedVersion() + ", status=" + input.status());
-        return logs.find(taskId, logId).orElseThrow();
+        WorkLog updated = logs.find(taskId, logId).orElseThrow();
+        audit.record(projectId, teamId, "WORK_LOG", logId, "WORK_LOG_VERIFIED", actor.id(), before, updated,
+                note);
+        return updated;
     }
 
     private record Validated(String content, BigDecimal hours, String problems, String nextPlan) {}

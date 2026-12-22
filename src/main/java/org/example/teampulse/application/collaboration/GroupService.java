@@ -7,6 +7,7 @@ import java.util.List;
 import org.example.teampulse.application.auth.AccountProfile;
 import org.example.teampulse.application.auth.AuthService;
 import org.example.teampulse.application.collaboration.ProjectService.Page;
+import org.example.teampulse.application.reporting.AuditRecorder;
 import org.example.teampulse.domain.Membership;
 import org.example.teampulse.domain.Team;
 import org.example.teampulse.domain.UserAccount.Role;
@@ -22,12 +23,15 @@ public class GroupService {
     private final MembershipRepository groups;
     private final AuthService auth;
     private final ProjectRepository changes;
+    private final AuditRecorder audit;
 
-    public GroupService(ProjectService projects, MembershipRepository groups, AuthService auth, ProjectRepository changes) {
+    public GroupService(ProjectService projects, MembershipRepository groups, AuthService auth,
+                        ProjectRepository changes, AuditRecorder audit) {
         this.projects = projects;
         this.groups = groups;
         this.auth = auth;
         this.changes = changes;
+        this.audit = audit;
     }
 
     public record Create(String name, List<String> usernames) {}
@@ -81,7 +85,9 @@ public class GroupService {
             }
         }
         changes.recordChange(actor.id(), "TEAM_CREATED", id, "project=" + projectId + ", accounts=" + accounts);
-        return get(projectId, id);
+        var created = get(projectId, id);
+        audit.record(projectId, id, "TEAM", id, "TEAM_CREATED", actor.id(), null, created, "");
+        return created;
     }
 
     @Transactional
@@ -94,7 +100,10 @@ public class GroupService {
         long member = groups.add(id, account);
         if (!groups.change(id, input.version(), team.leaderId())) throw conflict();
         changes.recordChange(actor.id(), "MEMBER_ADDED", id, "member=" + member + ", account=" + account);
-        return get(projectId, id);
+        var updated = get(projectId, id);
+        audit.record(projectId, id, "MEMBERSHIP", member, "MEMBER_ADDED", actor.id(), team, updated,
+                "account=" + account);
+        return updated;
     }
 
     @Transactional
@@ -106,6 +115,9 @@ public class GroupService {
         if (leader.isLeader()) return team;
         if (!groups.change(id, input.version(), leader.id())) throw conflict();
         changes.recordChange(actor.id(), "LEADER_ASSIGNED", id, "from=" + team.leaderId() + ", to=" + leader.id());
-        return get(projectId, id);
+        var updated = get(projectId, id);
+        audit.record(projectId, id, "TEAM", id, "LEADER_ASSIGNED", actor.id(), team, updated,
+                "from=" + team.leaderId() + ", to=" + leader.id());
+        return updated;
     }
 }

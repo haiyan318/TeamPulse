@@ -13,6 +13,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Set;
 import org.example.teampulse.application.auth.AccountProfile;
+import org.example.teampulse.application.reporting.AuditRecorder;
 import org.example.teampulse.domain.*;
 import org.example.teampulse.repository.*;
 import org.springframework.stereotype.Service;
@@ -31,14 +32,16 @@ public class EvidenceService {
     private final TaskRepository tasks;
     private final EvidenceRepository evidences;
     private final EvidenceStorage storage;
+    private final AuditRecorder audit;
 
     public EvidenceService(GroupService groups, ProjectRepository projects, TaskRepository tasks,
-                           EvidenceRepository evidences, EvidenceStorage storage) {
+                           EvidenceRepository evidences, EvidenceStorage storage, AuditRecorder audit) {
         this.groups = groups;
         this.projects = projects;
         this.tasks = tasks;
         this.evidences = evidences;
         this.storage = storage;
+        this.audit = audit;
     }
 
     public record LinkCommand(String title, String summary, String linkUrl, String requestKey) {}
@@ -75,7 +78,9 @@ public class EvidenceService {
         }
         long id = evidences.createLink(taskId, actor.id(), title, summary, linkUrl, opaqueKey, hash, now());
         projects.recordChange(actor.id(), "EVIDENCE_DRAFT_CREATED", id, "task=" + taskId + ", kind=LINK");
-        return evidences.find(taskId, id).orElseThrow();
+        Evidence created = evidences.find(taskId, id).orElseThrow();
+        audit.record(projectId, teamId, "EVIDENCE", id, "EVIDENCE_DRAFT_CREATED", actor.id(), null, created, "");
+        return created;
     }
 
     @Transactional
@@ -118,7 +123,9 @@ public class EvidenceService {
             long id = evidences.createFile(taskId, actor.id(), title, summary, stored, opaqueKey, hash, now());
             projects.recordChange(actor.id(), "EVIDENCE_DRAFT_CREATED", id,
                     "task=" + taskId + ", kind=FILE, size=" + stored.size());
-            return evidences.find(taskId, id).orElseThrow();
+            Evidence created = evidences.find(taskId, id).orElseThrow();
+            audit.record(projectId, teamId, "EVIDENCE", id, "EVIDENCE_DRAFT_CREATED", actor.id(), null, created, "");
+            return created;
         } catch (RuntimeException e) {
             storage.deleteQuietly(stored.storageKey());
             throw e;

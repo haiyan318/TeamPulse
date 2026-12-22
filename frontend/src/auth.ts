@@ -8,7 +8,7 @@ type Login = { token: string, user: Account }
 const storageKey = 'teampulse.session'
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly code?: string, readonly data?: unknown) {
     super(message)
   }
 }
@@ -27,7 +27,7 @@ export async function request<T>(path: string, method = 'GET', data?: unknown, a
   }
   const result = await response.json().catch(() => null)
   if (!response.ok || result?.code !== 'OK') {
-    throw new ApiError(response.status, result?.message || '服务暂时不可用，请稍后再试')
+    throw new ApiError(response.status, result?.message || '服务暂时不可用，请稍后再试', result?.code, result?.data)
   }
   return result.data as T
 }
@@ -45,7 +45,7 @@ export async function upload<T>(path: string, form: FormData): Promise<T> {
   }
   const result = await response.json().catch(() => null)
   if (!response.ok || result?.code !== 'OK') {
-    throw new ApiError(response.status, result?.message || '文件上传失败，请稍后再试')
+    throw new ApiError(response.status, result?.message || '文件上传失败，请稍后再试', result?.code, result?.data)
   }
   return result.data as T
 }
