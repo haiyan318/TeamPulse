@@ -396,17 +396,19 @@ public class AppealService {
         String dataCutoff = input.dataCutoff();
         List<Appeal.RebaseDecision> rebaseDecisions = input.rebaseDecisions() == null ? List.of()
                 : input.rebaseDecisions();
-        String payload = Hash.sha256("DECISION|" + appealId + "|" + decision + "|" + expected + "|"
-                + (input.expectedBaseResultId() == null ? "" : input.expectedBaseResultId()) + "|" + reason + "|"
-                + canonicalAdjustments(adjustments) + "|" + overrides + "|" + rebase + "|" + dataCutoff + "|"
-                + canonicalRebaseDecisions(rebaseDecisions));
-        var receipt = receipt(projectId, actor, "APPEAL_DECISION", requestKey, payload);
+        String base = "DECISION|" + appealId + "|" + decision + "|" + expected + "|"
+                + (input.expectedBaseResultId() == null ? "" : input.expectedBaseResultId())
+                + "|" + reason + "|" + canonicalAdjustments(adjustments)
+                + "|" + overrides + "|" + rebase + "|" + dataCutoff;
+        String payload = Hash.sha256(base + "|" + canonicalRebaseDecisions(rebaseDecisions));
+        String legacyPayload = rebaseDecisions.isEmpty() ? Hash.sha256(base) : null;
+        var receipt = decisionReceipt(projectId, actor, requestKey, payload, legacyPayload);
         if (receipt != null) return receipt;
 
         // 先读取工单取得范围，再按「评价范围 → 工单」顺序加锁，锁内复验回执与版本。
         results.lockScope(projectId, initial.cycleId(), initial.memberId());
         Appeal.Row row = appeals.lock(projectId, appealId).orElseThrow(CollaborationException::denied);
-        receipt = receipt(projectId, actor, "APPEAL_DECISION", requestKey, payload);
+        receipt = decisionReceipt(projectId, actor, requestKey, payload, legacyPayload);
         if (receipt != null) return receipt;
         checkTeacher(actor, row);
         checkVersion(row, expected);
@@ -615,6 +617,21 @@ public class AppealService {
         detail.put("currentWorkStatus", r == null ? null : r.status().name());
         detail.put("currentWorkPublishable", r != null && r.status() == Contribution.ResultStatus.DRAFT);
         return detail;
+    }
+
+    /**
+     * U02：旧版裁决回执末尾没有空 rebaseDecisions 分隔符。仅在本次规范化决定列表为空时，
+     * 额外接受旧格式哈希；当前格式仍照常匹配，非同载荷继续拒绝。
+     */
+    private Appeal.View decisionReceipt(long projectId, AccountProfile actor, String requestKey,
+                                        String payload, String legacyPayload) {
+        var prior = results.receiptPayload(projectId, actor.id(), "APPEAL_DECISION", requestKey);
+        if (prior.isEmpty()) return null;
+        String[] row = prior.get();
+        boolean currentMatch = payload.equals(row[0]);
+        boolean oldMatch = legacyPayload != null && legacyPayload.equals(row[0]);
+        if (!currentMatch && !oldMatch) throw requestKeyConflict();
+        return viewFromReceipt(row[1]);
     }
 
     private Appeal.View receipt(long projectId, AccountProfile actor, String operation, String requestKey,

@@ -279,6 +279,45 @@ class AppealFlowTests {
     }
 
     @Test
+    void replayDecisionWithPre020Receipt() throws Exception {
+        var teacher = actor("TEACHER");
+        var a = actor("STUDENT");
+        var c = fixture(teacher, a, actor("STUDENT"));
+        seedFacts(c, teacher);
+        long v1 = publishV1(c, teacher);
+        long id = createAppeal(a, c, v1, null, "legacy-create").get("id").asLong();
+        acceptAppeal(teacher, c, id, "legacy-accept");
+        String path = "/projects/" + c.pid() + "/appeals/" + id + "/decision";
+        String key = "legacy-" + UUID.randomUUID();
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("decision", "ACCEPT");
+        body.put("reason", "调整任务完成分");
+        body.put("expectedStatusVersion", 2);
+        body.put("expectedBaseResultId", v1);
+        body.put("requestKey", key);
+        body.put("adjustments", List.of(Map.of("indicatorCode", "TASK_COMPLETION",
+                "newScore", 100, "reason", "补充了完成记录")));
+        var first = call(teacher, "POST", path, body, 200);
+        String base = "DECISION|" + id + "|ACCEPT|2|" + v1
+                + "|调整任务完成分|TASK_COMPLETION:100:补充了完成记录;|[]|false|null";
+        String where = " WHERE project_id=? AND operator_id=? AND operation='APPEAL_DECISION' AND request_key=?";
+        String current = org.example.teampulse.application.evaluation.Hash.sha256(base + "|");
+        String legacy = org.example.teampulse.application.evaluation.Hash.sha256(base);
+        assertEquals(1, jdbc.update("UPDATE evaluation_write_request SET payload_hash=?" + where
+                + " AND payload_hash=?", legacy, c.pid(), teacher.id(), key, current));
+        var replay = call(teacher, "POST", path, body, 200);
+        assertEquals(first.at("/latestAppealRevision/resultId").asLong(),
+                replay.at("/latestAppealRevision/resultId").asLong());
+        body.put("rebaseDecisions", List.of(Map.of("appealId", id, "decision", "INHERIT")));
+        assertEquals("REQUEST_KEY_CONFLICT", rawCall(teacher, "POST", path, body, 409).get("code").asString());
+        body.remove("rebaseDecisions");
+        body.put("reason", "另一个裁决理由");
+        assertEquals("REQUEST_KEY_CONFLICT", rawCall(teacher, "POST", path, body, 409).get("code").asString());
+        assertEquals(legacy, jdbc.queryForObject("SELECT payload_hash FROM evaluation_write_request" + where,
+                String.class, c.pid(), teacher.id(), key));
+    }
+
+    @Test
     void rebaseRequiresExplicitInheritRevokeOverrideAndLinksHandles() throws Exception {
         var teacher = actor("TEACHER");
         var a = actor("STUDENT");

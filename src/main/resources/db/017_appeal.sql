@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS appeal_evidence (
     submitted_at DATETIME(6) NOT NULL,
     CHECK (kind IN ('TEXT','LINK','FILE')),
     FOREIGN KEY (appeal_id) REFERENCES appeal(id),
-    FOREIGN KEY (handle_id) REFERENCES appeal_handle(id),
+    CONSTRAINT fk_appeal_evidence_handle FOREIGN KEY (handle_id) REFERENCES appeal_handle(id),
     FOREIGN KEY (submitted_by) REFERENCES user_account(id),
     INDEX ix_appeal_evidence (appeal_id, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

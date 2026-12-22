@@ -273,7 +273,7 @@ public class ReportService {
                 .append(" · 聚合版本：").append(escape(stored.reference().aggregationVersion())).append("</p>");
         try {
             JsonNode content = mapper.readTree(job.reportPayloadJson());
-            appendProgress(html, content.get("progress"));
+            appendProgress(html, content.get("progress"), job);
             appendRisks(html, content.get("risks"));
             html.append("<h2>固定引用（原范围与逐人结果版本）</h2><details><summary>查看固定引用 JSON</summary><pre>")
                     .append(escape(pretty(content.get("fixedReference")))).append("</pre></details>");
@@ -284,7 +284,7 @@ public class ReportService {
         return html.toString();
     }
 
-    private void appendProgress(StringBuilder html, JsonNode progress) {
+    private void appendProgress(StringBuilder html, JsonNode progress, Report.Job job) {
         html.append("<h2>进度</h2>");
         if (progress == null || progress.isNull()) {
             html.append("<p>本报告没有进度数据。</p>");
@@ -293,6 +293,18 @@ public class ReportService {
         JsonNode basis = progress.get("basis");
         JsonNode stock = progress.get("stock");
         JsonNode activity = progress.get("activity");
+        if (stock == null && basis == null && activity == null
+                && progress.path("counts").isObject()) {
+            appendLegacyProgress(html, progress, job);
+            return;
+        }
+        if (stock == null || !stock.isObject() || !stock.path("counts").isObject()) {
+            html.append("<p>进度快照结构不完整，无法展示统计值。</p>");
+            appendHints(html, progress.get("dataHints"));
+            html.append("<details><summary>进度 JSON 依据</summary><pre>")
+                    .append(escape(pretty(progress))).append("</pre></details>");
+            return;
+        }
         html.append("<p class=\"muted\">统计期间：").append(escape(text(basis, "periodStart")))
                 .append(" 至 ").append(escape(text(basis, "periodEnd")))
                 .append("；存量口径：").append(escape(text(basis, "stockDefinition")))
@@ -342,6 +354,41 @@ public class ReportService {
         appendHints(html, progress.get("dataHints"));
         html.append("<details><summary>进度 JSON 依据</summary><pre>")
                 .append(escape(pretty(progress))).append("</pre></details>");
+    }
+
+    /** 旧版 a2eea93 报告直接冻结 counts/completionRate；重试时按原结构展示，不填造发生量。 */
+    private void appendLegacyProgress(StringBuilder html, JsonNode p, Report.Job job) {
+        String at = text(p, "evaluatedAt");
+        html.append("<p>报告所选期间：")
+                .append(escape(job.periodStart() + " 至 " + job.periodEnd()))
+                .append("。旧版看板快照，统计时点：")
+                .append(escape(at.isBlank() ? "未记录" : at))
+                .append("。此快照未按报告期末重建。</p>");
+        String[] codes = {"NOT_STARTED", "IN_PROGRESS", "REVIEWING", "DONE", "PAUSED", "CANCELLED"};
+        html.append("<h3>旧版快照存量</h3><table><thead><tr>")
+                .append("<th>未开始</th><th>进行中</th><th>待审核</th>")
+                .append("<th>已完成</th><th>已暂停</th><th>已取消</th>")
+                .append("</tr></thead><tbody><tr>");
+        for (String code : codes) {
+            html.append("<td>").append(legacyNumber(p.get("counts"), code)).append("</td>");
+        }
+        JsonNode rate = p.get("completionRate");
+        String rateText = rate == null ? "未记录" : rate.isNull() ? "不适用"
+                : rate.isNumber() ? rate.decimalValue().stripTrailingZeros().toPlainString() + "%"
+                : "未记录";
+        html.append("</tr></tbody></table><p>有效任务 ").append(legacyNumber(p, "activeTotal"))
+                .append(" · 已完成 ").append(legacyNumber(p, "doneCount"))
+                .append(" · 已取消 ").append(legacyNumber(p, "cancelledCount"))
+                .append(" · 完成率 ").append(rateText).append("</p>")
+                .append("<h3>期间发生量</h3><p>旧版快照未记录期间发生量。</p>");
+        appendHints(html, p.get("dataHints"));
+        html.append("<details><summary>进度 JSON 依据</summary><pre>")
+                .append(escape(pretty(p))).append("</pre></details>");
+    }
+
+    private static String legacyNumber(JsonNode node, String field) {
+        JsonNode value = node.get(field);
+        return value != null && value.isIntegralNumber() ? value.asString() : "未记录";
     }
 
     private void appendRisks(StringBuilder html, JsonNode risks) {

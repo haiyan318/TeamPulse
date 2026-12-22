@@ -364,6 +364,43 @@ class ReportArchiveTests {
     }
 
     @Test
+    void retryLegacyReportUsesFrozenDashboard() throws Exception {
+        var teacher = actor("TEACHER");
+        var a = actor("STUDENT");
+        var c = fixture(teacher, a, actor("STUDENT"));
+        seedFacts(c, teacher);
+        publishV1(c, teacher);
+        String path = "/projects/" + c.pid() + "/reports";
+        var job = call(teacher, "POST", path, reportBody(c, "legacy-" + UUID.randomUUID()), 200);
+        String id = job.get("reportId").asString();
+        assertEquals("SUCCEEDED", awaitReport(teacher, c, id).get("status").asString());
+        String raw = jdbc.queryForObject("SELECT report_payload_json FROM report_job WHERE report_id=?",
+                String.class, id);
+        var root = (tools.jackson.databind.node.ObjectNode) mapper.readTree(raw);
+        String old = """
+            {"counts":{"NOT_STARTED":0,"IN_PROGRESS":0,"REVIEWING":0,
+              "DONE":1,"PAUSED":0,"CANCELLED":0},"activeTotal":1,"doneCount":1,
+              "cancelledCount":0,"completionRate":100.0,"evaluatedAt":"2026-12-21 12:00:00"}
+            """;
+        root.set("progress", mapper.readTree(old));
+        String frozen = mapper.writeValueAsString(root);
+        assertEquals(1, jdbc.update("""
+            UPDATE report_job SET status='FAILED', completed_at=NULL,
+                progress_json=?, report_payload_json=? WHERE report_id=?
+            """, old, frozen, id));
+        call(teacher, "POST", path + "/" + id + "/retry", null, 200);
+        assertEquals("SUCCEEDED", awaitReport(teacher, c, id).get("status").asString());
+        String html = new String(download(teacher, path + "/" + id + "/download", 200).body(),
+                StandardCharsets.UTF_8);
+        String visible = html.substring(html.indexOf("<h2>进度</h2>"), html.indexOf("<details>"));
+        assertTrue(visible.contains("<td>0</td><td>0</td><td>0</td><td>1</td><td>0</td><td>0</td>"));
+        assertTrue(visible.contains("完成率 100%"));
+        assertTrue(visible.contains("旧版快照未记录期间发生量"));
+        assertEquals(frozen, jdbc.queryForObject(
+                "SELECT report_payload_json FROM report_job WHERE report_id=?", String.class, id));
+    }
+
+    @Test
     void memberLeaveIsWrittenToUnifiedAudit() throws Exception {
         var teacher = actor("TEACHER");
         var a = actor("STUDENT");
