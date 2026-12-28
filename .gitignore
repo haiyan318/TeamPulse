@@ -45,3 +45,7 @@ application-local.*
 *.jks
 uploads/
 *.bundle
+
+docs/编码交接/
+docs/测试用例/
+scripts/qa/
