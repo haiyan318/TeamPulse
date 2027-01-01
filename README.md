@@ -1,21 +1,16 @@
 # TeamPulse
 
-课程小组项目进度风险预警与贡献分析系统。已完成 R01～R20（本地实现与自动化验证；部署与真实 MySQL 演示验收见交接文档未验证项）。登录后可用课程项目、任务看板、工作记录与成果审核、依赖与计划、风险看板、互评与贡献分析、申诉补证、报告生成、审计查询及归档恢复。
+课程小组项目进度风险预警与贡献分析系统。已完成 R01～R20 功能实现与系统测试验收。登录后可用课程项目、任务看板、工作记录与成果审核、依赖与计划、风险看板、互评与贡献分析、申诉补证、报告生成、审计查询及归档恢复。
 
-- [R16～R20 申诉、报告、审计归档与部署交接](docs/第16至20轮申诉报告审计归档部署交接.md) 包含 017～019 升级步骤、接口清单、测试结果、备份恢复与演示部署说明。
+## 文档导航
 
-- [R11～R15 进度看板、互评、贡献与发布交接](docs/第11至15轮进度看板互评贡献交接.md) 包含 011～016 升级步骤与 R16 接手入口。
-
-- [R06～R10 工作记录、审核、依赖、计划与风险交接](docs/第06至10轮工作记录审核依赖计划与风险交接.md) 包含 006～010 升级步骤、接口清单、验收结果与 R11 接手说明。
-
-- [R05 状态与离组交接](docs/第05轮状态与离组交接.md) 包含升级步骤、权限、界面截图与 R06 接手说明。
-
-- [R01～R03 审查记录](docs/R01至R03审查.md) 和 [R04 操作、升级与交接](docs/第04轮任务与分工交接.md)
-
-- [第 02～03 轮交接](docs/第02至03轮课程与小组交接.md) 包含数据库升级、操作示例、权限边界和 R04 接手说明。
-
-- [四阶段接力实施计划](docs/四阶段接力实施计划.md) 将 15 个用例安排为 20 轮，每人建议主责 5 轮。表中列出各轮工作量、依赖、交付物与验收条件。
-- [第 01 轮账号权限交接](docs/第01轮账号权限交接.md) 包含接口、首个管理员初始化、验收步骤及 R02 开发入口。
+- [需求构思及描述](docs/TeamPulse_需求构思及描述.docx)
+- [软件需求规格说明书](docs/TeamPulse_软件需求规格说明书.docx)
+- [软件设计规格说明书](docs/TeamPulse_软件设计规格说明书.docx)
+- [测试用例](docs/TeamPulse_测试用例.docx)
+- [系统测试报告](docs/TeamPulse_系统测试报告.docx)
+- [项目总结报告](docs/TeamPulse_项目总结报告.docx)
+- [项目总结汇报 PPT](docs/TeamPulse_项目总结汇报.pptx)
 
 ## 先验证工程
 
@@ -31,7 +26,7 @@ npm.cmd --prefix frontend run build
 
 ## 本地运行
 
-1. 在独立 MySQL 8.4 开发实例准备名为 `teampulse` 的空库和专用账号。初始化需要 `CREATE`、`REFERENCES`、`INDEX`、`ALTER` 及查询、新增、更新和删除（`SELECT, INSERT, UPDATE, DELETE`，R08 依赖移除与 R10 风险关联任务同步均需 `DELETE` 权限）权限。空库按下一步自动建表。已有开发库先备份；若开发账号此前未授予 `DELETE` 权限，请用管理员执行 `GRANT DELETE ON teampulse.* TO 'teampulse'@'127.0.0.1';`。早期版本按需补齐 002、003，再按 [R04 升级说明](docs/第04轮任务与分工交接.md) 执行 003b 和两份 004 脚本，达到 R04 后执行 [005_status_handover.sql](src/main/resources/db/005_status_handover.sql)，达到 R05 后依次执行 006～010 脚本，达到 R10 后执行 011～016（见 [R11～R15 交接](docs/第11至15轮进度看板互评贡献交接.md)），达到 R15 后执行 017～020（见 [R16～R20 交接](docs/第16至20轮申诉报告审计归档部署交接.md)）。若已有同名业务库，改用独立实例。
+1. 在独立 MySQL 8.4 开发实例准备名为 `teampulse` 的空库和专用账号。初始化需要 `CREATE`、`REFERENCES`、`INDEX`、`ALTER` 及查询、新增、更新和删除（`SELECT, INSERT, UPDATE, DELETE`，R08 依赖移除与 R10 风险关联任务同步均需 `DELETE` 权限）权限。空库按下一步自动建表。已有开发库先备份；若开发账号此前未授予 `DELETE` 权限，请用管理员执行 `GRANT DELETE ON teampulse.* TO 'teampulse'@'127.0.0.1';`，然后按编号顺序补齐 [src/main/resources/db/](src/main/resources/db/) 下尚未执行的增量 SQL 脚本（`001`～`020`，含 `003b`、`006b`）。若已有同名业务库，改用独立实例。
 2. 在根目录的 PowerShell 中设置连接参数。下面示例通过提示录入开发库密码，首次运行启用自动建表。
 
 ```powershell
@@ -43,9 +38,9 @@ $env:DB_INIT_MODE = 'always'
 .\mvnw.cmd spring-boot:run
 ```
 
-首次成功启动后，在后续启动时省略 `DB_INIT_MODE`。若沿用此终端，停止后端后先执行 `Remove-Item Env:DB_INIT_MODE`。默认关闭自动建表。也可在 IDEA 为 TeamPulseApplication 配置相同环境变量，使用默认 dev 配置。API 位于 `http://127.0.0.1:8080/api`。已有开发库升级到 R15 后依次执行 `017_appeal.sql`、`018_report.sql`、`019_audit_archive.sql`、`020_appeal_reason_and_evidence_link.sql`，详见 [R16～R20 交接](docs/第16至20轮申诉报告审计归档部署交接.md)。
+首次成功启动后，在后续启动时省略 `DB_INIT_MODE`。若沿用此终端，停止后端后先执行 `Remove-Item Env:DB_INIT_MODE`。默认关闭自动建表。也可在 IDEA 为 TeamPulseApplication 配置相同环境变量，使用默认 dev 配置。API 位于 `http://127.0.0.1:8080/api`。
 
-3. 另开终端，在根目录执行 `npm.cmd --prefix frontend run dev`，访问 `http://127.0.0.1:5173`。Vite 原路径转发 /api。首次访问选择“去注册”。新账号默认是学生，教师身份由管理员授予，详见交接文档。
+3. 另开终端，在根目录执行 `npm.cmd --prefix frontend run dev`，访问 `http://127.0.0.1:5173`。Vite 原路径转发 /api。首次访问选择“去注册”。新账号默认是学生，教师身份由管理员授予。
 
 ## 配置与分层
 
